@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::App;
-use crate::discord::{MANAGE_GUILD, SILENT, avatar, display_name, has};
+use crate::discord::{SILENT, avatar, display_name};
 use crate::json::Json;
 use crate::store::{CountResult, Game, Store, normalize_word, random_index};
 
@@ -33,51 +33,42 @@ fn handle(app: &App, message: &Json) -> Result<(), String> {
     let user_id = user["id"].str();
 
     let responses = {
-        let command = if content.starts_with("?phobo") {
-            content.split_whitespace().nth(1).unwrap_or_default()
-        } else {
-            ""
+        let (bot_id, bot_name) = {
+            let cache = app.discord.cache.read().unwrap();
+            (
+                cache.user["id"].str().to_owned(),
+                cache.user["username"].str().to_owned(),
+            )
         };
-        if matches!(command, "set" | "unset") {
-            vec![Response::Reply(prefix(app, message, command)?)]
-        } else {
-            let (bot_id, bot_name) = {
-                let cache = app.discord.cache.read().unwrap();
-                (
-                    cache.user["id"].str().to_owned(),
-                    cache.user["username"].str().to_owned(),
-                )
-            };
-            let mut store = app.store.lock().unwrap();
-            if store.counting.contains_key(channel) {
-                match store.submit_count(channel, content, user_id)? {
-                    Some(CountResult::Correct) => vec![Response::Reaction(true)],
-                    Some(result) => {
-                        let reason = if result == CountResult::SamePlayer {
-                            "Bạn không thể đếm hai lần liên tiếp!"
-                        } else {
-                            "Bạn đã đếm sai!"
-                        };
-                        vec![
-                            Response::Reaction(false),
-                            Response::Reply(format!(
-                                "{reason} Số đếm đã được reset về **0**. Hãy bắt đầu lại từ **1**."
-                            )),
-                        ]
-                    }
-                    None => Vec::new(),
+        let mut store = app.store.lock().unwrap();
+        if store.counting.contains_key(channel) {
+            match store.submit_count(channel, content, user_id)? {
+                Some(CountResult::Correct) => vec![Response::Reaction(true)],
+                Some(result) => {
+                    let reason = if result == CountResult::SamePlayer {
+                        "Bạn không thể đếm hai lần liên tiếp!"
+                    } else {
+                        "Bạn đã đếm sai!"
+                    };
+                    vec![
+                        Response::Reaction(false),
+                        Response::Reply(format!(
+                            "{reason} Số đếm đã được reset về **0**. Hãy bắt đầu lại từ **1**."
+                        )),
+                    ]
                 }
-            } else if let Some(config) = store
-                .configs
-                .get(channel)
-                .filter(|config| config.guild == guild)
-            {
-                let bot_mode = config.bot;
-                play(&mut store, message, bot_mode, &bot_id, &bot_name)?
-            } else {
-                store.add_query(1);
-                Vec::new()
+                None => Vec::new(),
             }
+        } else if let Some(config) = store
+            .configs
+            .get(channel)
+            .filter(|config| config.guild == guild)
+        {
+            let bot_mode = config.bot;
+            play(&mut store, message, bot_mode, &bot_id, &bot_name)?
+        } else {
+            store.add_query(1);
+            Vec::new()
         }
     };
 
@@ -104,45 +95,6 @@ fn handle(app: &App, message: &Json) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn prefix(app: &App, message: &Json, command: &str) -> Result<String, String> {
-    let guild = message["guild_id"].str();
-    let channel = message["channel_id"].str();
-    let user = message["author"]["id"].str();
-    let (permissions, name, guild_name) = {
-        let cache = app.discord.cache.read().unwrap();
-        let state = cache.guilds.get(guild).ok_or("Máy chủ chưa sẵn sàng")?;
-        let channel_state = state.channels.get(channel).unwrap_or(&Json::Null);
-        let permissions = state.permissions(guild, user, &message["member"], channel_state);
-        let name = channel_state["name"]
-            .opt_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("<#{channel}>"));
-        (permissions, name, state.data["name"].str().to_owned())
-    };
-    if !has(permissions, MANAGE_GUILD) {
-        return Ok("Bạn cần có quyền `MANAGE_GUILD` để dùng lệnh này".into());
-    }
-    let mut store = app.store.lock().unwrap();
-    if command == "unset" {
-        let result = store.unset(channel)?;
-        return Ok(match result {
-            Some(mode) => {
-                format!("Đã xoá cài đặt kênh {mode} **{name}** của máy chủ **{guild_name}**!")
-            }
-            None => format!("Kênh **{name}** chưa được cài đặt trò chơi!"),
-        });
-    }
-    if store.counting.contains_key(channel) {
-        return Ok(
-            "Kênh này đang chơi đếm số. Hãy dùng `/unset-channel` trước khi bật nối từ.".into(),
-        );
-    }
-    store.set_word_channel(guild, channel, false)?;
-    Ok(format!(
-        "Bạn đã chọn kênh **{name}** làm kênh nối từ của máy chủ **{guild_name}**. Dùng `!start` để bắt đầu trò chơi"
-    ))
 }
 
 fn play(
@@ -379,7 +331,34 @@ fn schedule_delete(path: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Reply, database, dictionary, mock, store};
+    use crate::discord::Guild;
+    use crate::test_support::{Reply, app, database, dictionary, mock, store};
+
+    #[test]
+    fn legacy_prefix_messages_no_longer_configure_channels() {
+        let replies = database(&[
+            ("words", dictionary()),
+            (
+                "counting_channels",
+                vec![json!({"channel_id": "count", "guild_id": "guild", "current_count": "5"})],
+            ),
+        ]);
+        mock(replies, || {
+            let app = app(store());
+            app.discord.cache.write().unwrap().guilds.insert(
+                "guild".into(),
+                Guild::from_gateway(json!({"id": "guild", "owner_id": "owner"}), "bot"),
+            );
+            for (channel, content) in [("word", "?phobo set"), ("count", "?phobo unset")] {
+                let message = json!({"id": "message", "guild_id": "guild", "channel_id": channel,
+                    "content": content, "author": {"id": "owner"}});
+                handle(&app, &message).unwrap();
+            }
+            let store = app.store.lock().unwrap();
+            assert!(!store.configs.contains_key("word"));
+            assert_eq!(store.counting["count"].count, "5");
+        });
+    }
 
     #[test]
     fn loads_a_round_then_continues_against_the_bot_and_saves_stats() {

@@ -32,9 +32,9 @@ Mời bot vào máy chủ với các scope `bot` và `applications.commands`. C�
 
 ### Deploy từ GitHub Release
 
-Gói [Linux x86_64](https://github.com/hakolilim/orenjineko/releases/latest) chạy trên Debian 12 x86_64. Gói gồm binary `orenjineko`, mẫu `.env.example` và `supabase/schema.sql`.
+Gói [Linux x86_64](https://github.com/hakolilim/orenjineko/releases/latest) chạy trên Debian 12 x86_64. Binary `orenjineko` nằm ngay ở gốc gói nén, cùng với `.env.example` và `supabase/schema.sql`. Giải nén trong `$HOME/orenjineko` để binary nằm ở `$HOME/orenjineko/orenjineko`.
 
-Trên VPS Debian 12, cài thư viện, tải gói bằng tài khoản quản lý PM2 và kiểm tra SHA-256 trước khi giải nén.
+Trên VPS Debian 12, cài thư viện, tải gói và file `.sha256` vào cùng một thư mục bằng tài khoản quản lý PM2. Kiểm tra SHA-256 của gói `.tar.gz` trước khi giải nén.
 
 ```bash
 sudo apt update
@@ -152,8 +152,6 @@ Các ví dụ dùng tên tham số của slash command; với tham số có lự
 | `/broadcast message:<nội dung>` | Gửi thông báo đến các kênh nối từ và đếm số đã cấu hình. | Trong `REPORT_CHANNEL`; mọi thành viên có quyền dùng lệnh tại đó đều dùng được. |
 | `/leave [guild:<máy chủ>]` | Xoá dữ liệu của máy chủ được chọn rồi cho bot rời. | `MANAGE_GUILD`; tuỳ chọn `guild` chỉ dùng trong `REPORT_CHANNEL`. |
 | `/ai message:<câu hỏi> [system:<chỉ dẫn>] [visible:false]` | Chat AI với ngữ cảnh từ kênh hiện tại. | Đã cấu hình AI; bot đọc được lịch sử kênh. |
-
-Có thể dùng `?phobo set` để chọn **kênh hiện tại** làm kênh nối từ, hoặc `?phobo unset` để tắt trò chơi trong kênh hiện tại. Cả hai cần `MANAGE_GUILD`; đây là prefix được giữ trong mã nguồn.
 
 ### Nối từ
 

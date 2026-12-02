@@ -484,12 +484,12 @@ fn help() -> Json {
     let mut result = embed(vec![
         field(
             "Nối từ",
-            "Chọn kênh với \x60/set-channel\x60. Dùng \x60!start\x60 để bắt đầu, \x60!stop\x60 để sang ván mới. Mỗi lượt gửi một từ hai tiếng, bắt đầu bằng tiếng cuối của từ trước. Không lặp từ hoặc chơi hai lượt liên tiếp.",
+            "Dùng \x60/set-channel channel:#kênh\x60 để chơi nối từ. Muốn chơi với bot, chọn **Nối từ với bot (True)** trong \x60bot_mode\x60. Gõ \x60!start\x60 để bắt đầu hoặc \x60!stop\x60 để sang ván mới. Mỗi lượt gửi một từ hai tiếng, bắt đầu bằng tiếng cuối của từ trước. Không lặp từ hoặc chơi hai lượt liên tiếp.",
             false,
         ),
         field(
             "Đếm số",
-            "Chọn \x60/set-channel bot_mode:counting\x60 rồi đếm từ **1**. Đếm sai hoặc đếm hai lần liên tiếp sẽ reset về 0.",
+            "Dùng \x60/set-channel channel:#kênh\x60 và chọn **Đếm số** trong \x60bot_mode\x60. Gửi số **1** để bắt đầu, không cần \x60!start\x60. Đếm sai hoặc đếm hai lần liên tiếp sẽ đặt lại số đếm về **0**.",
             false,
         ),
         field(
@@ -509,7 +509,7 @@ fn help() -> Json {
         ),
         field(
             "Quản lý",
-            "\x60/set-channel\x60 và \x60/unset-channel\x60 cần **MANAGE_GUILD**. Lệnh prefix cho kênh hiện tại là \x60?phobo set\x60 và \x60?phobo unset\x60. \x60/leave\x60 xoá dữ liệu và cho bot rời máy chủ.",
+            "Dùng \x60/set-channel channel:#kênh\x60 để cấu hình trò chơi hoặc \x60/unset-channel channel:#kênh\x60 để xoá cấu hình. Dùng \x60/leave\x60 để xoá dữ liệu và cho bot rời máy chủ. Các lệnh này cần quyền **MANAGE_GUILD**.",
             false,
         ),
         field(
