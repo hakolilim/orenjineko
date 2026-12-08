@@ -246,8 +246,9 @@ fn query_word(query: &str) -> String {
 }
 
 fn status(app: &App) -> Json {
-    let (ready, guilds, tag, icon) = {
+    let (ready, guilds, tag, icon, gateway) = {
         let cache = app.discord.cache.read().unwrap();
+        let gateway = cache.gateway.json(cache.ping);
         if cache.ready {
             let user = &cache.user;
             let username = user["username"].str();
@@ -257,9 +258,15 @@ fn status(app: &App) -> Json {
             } else {
                 format!("{username}#{discriminator}")
             };
-            (true, cache.guilds.len(), Some(tag), Some(avatar(user)))
+            (
+                true,
+                cache.guilds.len(),
+                Some(tag),
+                Some(avatar(user)),
+                gateway,
+            )
         } else {
-            (false, 0, None, None)
+            (false, 0, None, None, gateway)
         }
     };
     let store = app.store.lock().unwrap();
@@ -267,6 +274,7 @@ fn status(app: &App) -> Json {
     json!({
         "status": (if ready { "online" } else { "booting" }), "ready": ready, "bot": {"tag": tag, "avatar": icon},
         "shard": {"id": (app.config.shard_id), "count": (app.config.shard_count), "guilds": guilds},
+        "gateway": gateway,
         "guilds": (if ready { app.total_guilds() } else { 0 }), "uptimeMs": (uptime.as_millis()), "uptime": (format_uptime(uptime.as_secs())),
         "stats": {
             "wordPlayed": (store.words), "roundPlayed": (store.rounds), "players": (store.players()),
@@ -720,6 +728,9 @@ mod route_tests {
         assert_eq!(route(&app, "/health").body, r#"{"status":"ok"}"#);
         let pending = Json::parse(route(&app, "/api/status").body.as_bytes()).unwrap();
         assert_eq!(pending["status"].str(), "booting");
+        assert_eq!(pending["gateway"]["reconnects"].int(), 0);
+        assert!(pending["gateway"]["lastDisconnectReason"].is_null());
+        assert!(pending["gateway"]["lastHeartbeatRttMs"].is_null());
         assert_eq!(route(&app, "/invite").code, 503);
         {
             let mut cache = app.discord.cache.write().unwrap();

@@ -4,9 +4,9 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::discord::Guild;
+use crate::discord::{Guild, now_ms};
 use crate::json::Json;
-use crate::websocket::{Event, WebSocket};
+use crate::websocket::{ConnectError, Event, WebSocket};
 use crate::{App, SHUTDOWN, commands, game};
 
 const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 15);
@@ -49,18 +49,18 @@ impl Workers {
         }
     }
 
-    fn message(&self, data: Json) {
+    fn message(&self, app: &App, data: Json) {
         if data["author"]["bot"].bool() || data["guild_id"].str().is_empty() {
             return;
         }
         let id = data["guild_id"].str().parse::<u64>().unwrap_or_default();
         let channel = &self.messages[worker_index(id, self.shard_count, self.messages.len())];
         if channel.try_send(data).is_err() {
-            eprintln!("Hàng đợi tin nhắn Discord đã đầy");
+            queue_drop(app, "message");
         }
     }
 
-    fn interaction(&self, mut data: Json) {
+    fn interaction(&self, app: &App, mut data: Json) {
         let pool = match (data["type"].int(), data["data"]["name"].str()) {
             (4, _) => &self.autocomplete,
             (2, "ai") => &self.ai,
@@ -73,7 +73,7 @@ impl Workers {
                 Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => data = value,
             }
         }
-        eprintln!("Hàng đợi tương tác Discord đã đầy");
+        queue_drop(app, "interaction");
     }
 
     fn join(self) {
@@ -119,12 +119,128 @@ impl Session {
     fn resumable(&self) -> bool {
         !self.id.is_empty() && self.sequence.is_some()
     }
+
+    fn after_disconnect(&mut self, action: &Action) -> &'static str {
+        match action {
+            Action::Fatal(_) => "stop",
+            Action::Identify => {
+                *self = Self::default();
+                "identify"
+            }
+            Action::Retry if self.resumable() => "resume",
+            Action::Retry => "identify",
+        }
+    }
 }
 
-enum Disconnect {
+#[derive(Default)]
+pub struct Diagnostics {
+    attempts: u64,
+    attempt_started_at_ms: Option<u128>,
+    auth: Option<&'static str>,
+    last_disconnect_at_ms: Option<u128>,
+    last_disconnect_reason: Option<&'static str>,
+    last_close_code: Option<u16>,
+    last_ack_at_ms: Option<u128>,
+    ready_count: u64,
+    resumed_count: u64,
+    queue_drops: u64,
+}
+
+impl Diagnostics {
+    pub fn json(&self, ping: Option<u128>) -> Json {
+        json!({
+            "reconnects": (self.attempts.saturating_sub(1)),
+            "attemptStartedAtMs": (self.attempt_started_at_ms), "authMode": (self.auth),
+            "lastDisconnectAtMs": (self.last_disconnect_at_ms),
+            "lastDisconnectReason": (self.last_disconnect_reason), "lastCloseCode": (self.last_close_code),
+            "lastHeartbeatAckAtMs": (self.last_ack_at_ms), "lastHeartbeatRttMs": ping,
+            "readyCount": (self.ready_count), "resumedCount": (self.resumed_count),
+            "queueDrops": (self.queue_drops)
+        })
+    }
+
+    fn begin(&mut self, at_ms: u128) -> u64 {
+        self.attempts += 1;
+        self.attempt_started_at_ms = Some(at_ms);
+        self.auth = None;
+        self.attempts
+    }
+
+    fn disconnected(&mut self, reason: &Disconnect, at_ms: u128) {
+        self.last_disconnect_at_ms = Some(at_ms);
+        self.last_disconnect_reason = Some(reason.kind);
+        self.last_close_code = reason.close_code;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
     Retry,
     Identify,
     Fatal(u16),
+}
+
+#[derive(Debug)]
+struct Disconnect {
+    kind: &'static str,
+    action: Action,
+    close_code: Option<u16>,
+    detail: String,
+}
+
+impl Disconnect {
+    fn retry(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            action: Action::Retry,
+            close_code: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn close(code: u16, reason: &str) -> Self {
+        let (kind, action) = match code {
+            4004 | 4010..=4014 => ("gateway_fatal_close", Action::Fatal(code)),
+            4007 | 4009 => ("gateway_session_lost", Action::Identify),
+            4008 => ("gateway_rate_limited", Action::Retry),
+            _ => ("gateway_close", Action::Retry),
+        };
+        Self {
+            kind,
+            action,
+            close_code: Some(code),
+            detail: close_reason_for_log(reason).into(),
+        }
+    }
+}
+
+// Close text is server-supplied. Preserve common Discord reasons in logs, but
+// never print arbitrary text (which can contain credentials or control codes).
+fn close_reason_for_log(reason: &str) -> &'static str {
+    match reason
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => "",
+        "rate limited" | "rate limit exceeded" => "rate limited",
+        "session timed out" | "session timeout" => "session timed out",
+        "invalid seq" | "invalid sequence" => "invalid sequence",
+        "authentication failed" => "authentication failed",
+        "not authenticated" => "not authenticated",
+        "already authenticated" => "already authenticated",
+        "invalid shard" => "invalid shard",
+        "sharding required" => "sharding required",
+        "invalid api version" => "invalid API version",
+        "invalid intent(s)" => "invalid intents",
+        "disallowed intent(s)" => "disallowed intents",
+        "unknown error" => "unknown error",
+        "unknown opcode" => "unknown opcode",
+        "decode error" => "decode error",
+        _ => "[unrecognized close text omitted]",
+    }
 }
 
 pub fn run(app: Arc<App>) -> Result<(), String> {
@@ -135,8 +251,12 @@ pub fn run(app: Arc<App>) -> Result<(), String> {
         .and_then(|info| {
             let (shard, count) = (app.config.shard_id, app.config.shard_count);
             let limits = Limits::from(&info);
-            eprintln!("Shard {shard}/{count}. {}", limits.describe(count));
-            pause(identify_delay(shard, limits.max_concurrency));
+            let delay = identify_delay(shard, limits.max_concurrency);
+            eprintln!(
+                "Discord Gateway startup at_ms={} pid={} shard={shard}/{count} max_concurrency={} identify_delay_ms={}. {}",
+                now_ms(), std::process::id(), limits.max_concurrency, delay.as_millis(), limits.describe(count)
+            );
+            pause(delay);
             connect_loop(&app, &workers, &limits.url)
         });
     SHUTDOWN.store(true, Ordering::Relaxed);
@@ -210,75 +330,150 @@ fn fatal_message(code: u16, shard_count: u32) -> String {
     format!("Discord Gateway từ chối phiên (mã {code}). {hint}")
 }
 
+// Keep the existing retry policy until production evidence identifies the trigger.
+fn retry_delay(backoff: Duration, attempt_elapsed: Duration) -> (Duration, Duration, bool) {
+    let reset = attempt_elapsed > Duration::from_secs(60);
+    let delay = if reset {
+        Duration::from_secs(1)
+    } else {
+        backoff
+    };
+    (delay, (delay * 2).min(Duration::from_secs(30)), reset)
+}
+
 fn connect_loop(app: &Arc<App>, workers: &Workers, gateway_url: &str) -> Result<(), String> {
     let mut session = Session::default();
-    let mut backoff = 1;
+    let mut backoff = Duration::from_secs(1);
+    let shard = app.config.shard_id;
+    let pid = std::process::id();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        let url = if session.resume_url.is_empty() {
-            gateway_url
+        let (url, url_kind) = if session.resume_url.is_empty() {
+            (gateway_url, "gateway")
         } else {
-            &session.resume_url
+            (&*session.resume_url, "resume")
         };
+        let at_ms = now_ms();
+        let attempt = app.discord.cache.write().unwrap().gateway.begin(at_ms);
+        let resumable = session.resumable();
+        eprintln!(
+            "Discord Gateway connect at_ms={at_ms} pid={pid} shard={shard} attempt={attempt} url_kind={url_kind} resumable={resumable}"
+        );
         let started = Instant::now();
-        let result = WebSocket::connect(url)
-            .and_then(|mut ws| connection(app, workers, &mut ws, &mut session));
-        app.discord.cache.write().unwrap().ready = false;
-        if SHUTDOWN.load(Ordering::Relaxed) {
-            break;
-        }
-        match result {
-            Ok(Disconnect::Fatal(code)) => {
-                return Err(fatal_message(code, app.config.shard_count));
+        let mut upgraded = None;
+        let result = match WebSocket::connect(url) {
+            Ok(mut ws) => {
+                upgraded = Some(Instant::now());
+                connection(app, workers, &mut ws, &mut session, Instant::now)
             }
-            Ok(Disconnect::Identify) => session = Session::default(),
-            Ok(Disconnect::Retry) => {}
-            Err(error) => eprintln!("Discord Gateway mất kết nối: {error}"),
+            Err(ConnectError::Transport(error)) => {
+                Err(Disconnect::retry("transport_connect", error))
+            }
+            Err(ConnectError::Upgrade(error)) => Err(Disconnect::retry("websocket_upgrade", error)),
+        };
+        let elapsed = started.elapsed();
+        let websocket_ms = upgraded.map(|upgraded| upgraded.elapsed().as_millis());
+        let at_ms = now_ms();
+        let (reason, auth, last_ack_at_ms, last_rtt_ms) = {
+            let mut cache = app.discord.cache.write().unwrap();
+            cache.ready = false;
+            match result {
+                Err(reason) if !SHUTDOWN.load(Ordering::Relaxed) => {
+                    cache.gateway.disconnected(&reason, at_ms);
+                    (
+                        reason,
+                        cache.gateway.auth,
+                        cache.gateway.last_ack_at_ms,
+                        cache.ping,
+                    )
+                }
+                _ => break,
+            }
+        };
+        let (delay, next, reset) = retry_delay(backoff, elapsed);
+        let next_mode = session.after_disconnect(&reason.action);
+        let delay_ms = if next_mode == "stop" {
+            0
+        } else {
+            delay.as_millis()
+        };
+        eprintln!(
+            "Discord Gateway disconnect at_ms={at_ms} pid={pid} shard={shard} attempt={attempt} reason={} close_code={:?} detail={:?} attempt_ms={} websocket_ms={websocket_ms:?} auth={auth:?} next={next_mode} retry_ms={delay_ms} backoff_reset={reset} last_ack_at_ms={last_ack_at_ms:?} last_rtt_ms={last_rtt_ms:?}",
+            reason.kind,
+            reason.close_code,
+            reason.detail,
+            elapsed.as_millis()
+        );
+        if let Action::Fatal(code) = reason.action {
+            return Err(fatal_message(code, app.config.shard_count));
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = 1;
-        }
-        pause(Duration::from_secs(backoff));
-        backoff = (backoff * 2).min(30);
+        pause(delay);
+        backoff = next;
     }
     Ok(())
+}
+
+trait GatewaySocket {
+    fn text(&mut self, text: &str) -> Result<(), String>;
+    fn receive(&mut self) -> Result<Event, String>;
+}
+
+impl GatewaySocket for WebSocket {
+    fn text(&mut self, text: &str) -> Result<(), String> {
+        WebSocket::text(self, text)
+    }
+
+    fn receive(&mut self) -> Result<Event, String> {
+        WebSocket::receive(self)
+    }
 }
 
 fn connection(
     app: &Arc<App>,
     workers: &Workers,
-    ws: &mut WebSocket,
+    ws: &mut impl GatewaySocket,
     session: &mut Session,
-) -> Result<Disconnect, String> {
+    clock: impl Fn() -> Instant,
+) -> Result<(), Disconnect> {
     let mut interval = Duration::from_secs(45);
-    let mut next_beat = Instant::now() + interval;
-    let mut waiting_for_ack = None;
+    let start = clock();
+    let mut next_beat = start + interval;
+    let mut waiting_for_ack = None::<Instant>;
     let mut received_hello = false;
-    let hello_deadline = Instant::now() + Duration::from_secs(15);
+    let hello_deadline = start + Duration::from_secs(15);
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        let now = Instant::now();
+        let now = clock();
         if !received_hello && now >= hello_deadline {
-            return Err("Discord Gateway không gửi HELLO".into());
+            return Err(Disconnect::retry(
+                "hello_timeout",
+                "Discord Gateway không gửi HELLO",
+            ));
         }
         if now >= next_beat {
-            if waiting_for_ack.is_some() {
-                return Err("Discord Gateway không xác nhận heartbeat".into());
+            if let Some(sent) = waiting_for_ack {
+                return Err(Disconnect::retry(
+                    "heartbeat_timeout",
+                    format!(
+                        "interval_ms={} unacked_ms={} loop_late_ms={}",
+                        interval.as_millis(),
+                        (now - sent).as_millis(),
+                        (now - next_beat).as_millis()
+                    ),
+                ));
             }
             heartbeat(ws, session)?;
             waiting_for_ack = Some(now);
             next_beat = now + interval;
         }
-        match ws.receive()? {
+        match ws
+            .receive()
+            .map_err(|error| Disconnect::retry("websocket_receive", error))?
+        {
             Event::Pending => thread::sleep(Duration::from_millis(15)),
-            Event::Close(code) => {
-                return Ok(match code {
-                    4004 | 4010..=4014 => Disconnect::Fatal(code),
-                    4007 | 4009 => Disconnect::Identify,
-                    _ => Disconnect::Retry,
-                });
-            }
+            Event::Close { code, reason } => return Err(Disconnect::close(code, &reason)),
             Event::Text(payload) => {
-                let data = Json::parse(&payload)?;
+                let data = Json::parse(&payload)
+                    .map_err(|error| Disconnect::retry("gateway_parse", error))?;
                 if !data["s"].is_null() {
                     session.sequence = Some(data["s"].int());
                 }
@@ -286,35 +481,59 @@ fn connection(
                     0 => dispatch(app, workers, session, data["t"].str(), data["d"].clone()),
                     1 => {
                         heartbeat(ws, session)?;
-                        waiting_for_ack = Some(Instant::now());
+                        waiting_for_ack = Some(clock());
                     }
-                    7 => return Ok(Disconnect::Retry),
+                    7 => return Err(Disconnect::retry("gateway_reconnect", "op=7")),
                     9 => {
-                        return Ok(if data["d"].bool() {
-                            Disconnect::Retry
-                        } else {
-                            Disconnect::Identify
-                        });
+                        let resumable = data["d"].bool();
+                        let mut reason = Disconnect::retry(
+                            "gateway_invalid_session",
+                            format!("op=9 resumable={resumable}"),
+                        );
+                        if !resumable {
+                            reason.action = Action::Identify;
+                        }
+                        return Err(reason);
                     }
                     10 => {
                         received_hello = true;
                         let ms =
                             data["d"]["heartbeat_interval"].int().clamp(1000, 300_000) as usize;
                         interval = Duration::from_millis(ms as u64);
-                        next_beat = Instant::now()
-                            + Duration::from_millis(crate::store::random_index(ms) as u64);
+                        next_beat =
+                            clock() + Duration::from_millis(crate::store::random_index(ms) as u64);
                         let token = &app.discord.token;
-                        let identify = if session.resumable() {
-                            json!({"op": 6, "d": {"token": token, "session_id": (&session.id), "seq": (session.sequence)}})
+                        let (mode, payload) = if session.resumable() {
+                            (
+                                "resume",
+                                json!({"op": 6, "d": {"token": token, "session_id": (&session.id), "seq": (session.sequence)}}),
+                            )
                         } else {
-                            identify(token, app.config.shard_id, app.config.shard_count)
+                            (
+                                "identify",
+                                identify(token, app.config.shard_id, app.config.shard_count),
+                            )
                         };
-                        ws.text(&identify.encode())?;
+                        let attempt = {
+                            let mut cache = app.discord.cache.write().unwrap();
+                            cache.gateway.auth = Some(mode);
+                            cache.gateway.attempts
+                        };
+                        eprintln!(
+                            "Discord Gateway auth at_ms={} pid={} shard={} attempt={attempt} mode={mode} heartbeat_interval_ms={ms}",
+                            now_ms(),
+                            std::process::id(),
+                            app.config.shard_id
+                        );
+                        ws.text(&payload.encode())
+                            .map_err(|error| Disconnect::retry("auth_write", error))?;
                     }
                     11 => {
                         if let Some(sent) = waiting_for_ack.take() {
-                            app.discord.cache.write().unwrap().ping =
-                                Some(sent.elapsed().as_millis());
+                            let rtt = (clock() - sent).as_millis();
+                            let mut cache = app.discord.cache.write().unwrap();
+                            cache.ping = Some(rtt);
+                            cache.gateway.last_ack_at_ms = Some(now_ms());
                         }
                     }
                     _ => {}
@@ -322,7 +541,7 @@ fn connection(
             }
         }
     }
-    Ok(Disconnect::Retry)
+    Ok(())
 }
 
 fn identify(token: &str, shard_id: u32, shard_count: u32) -> Json {
@@ -336,8 +555,9 @@ fn identify(token: &str, shard_id: u32, shard_count: u32) -> Json {
     }})
 }
 
-fn heartbeat(ws: &mut WebSocket, session: &Session) -> Result<(), String> {
+fn heartbeat(ws: &mut impl GatewaySocket, session: &Session) -> Result<(), Disconnect> {
     ws.text(&json!({"op": 1, "d": (session.sequence)}).encode())
+        .map_err(|error| Disconnect::retry("heartbeat_write", error))
 }
 
 fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &str, data: Json) {
@@ -357,14 +577,10 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
                 );
             }
             cache.ready = true;
+            cache.gateway.ready_count += 1;
+            let (attempt, count) = (cache.gateway.attempts, cache.gateway.ready_count);
             drop(cache);
-            eprintln!(
-                "Đã kết nối Discord với {} (shard {}/{}, {} máy chủ)",
-                data["user"]["username"].str(),
-                app.config.shard_id,
-                app.config.shard_count,
-                data["guilds"].array().len()
-            );
+            log_ready(app, "ready", attempt, count);
             // The command list is global, so one shard registers it. Every shard doing a
             // bulk overwrite at once only burns Discord's command-update rate limit.
             if app.config.shard_id == 0 && !app.synced.swap(true, Ordering::Relaxed) {
@@ -381,7 +597,14 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
                 });
             }
         }
-        "RESUMED" => app.discord.cache.write().unwrap().ready = true,
+        "RESUMED" => {
+            let mut cache = app.discord.cache.write().unwrap();
+            cache.ready = true;
+            cache.gateway.resumed_count += 1;
+            let (attempt, count) = (cache.gateway.attempts, cache.gateway.resumed_count);
+            drop(cache);
+            log_ready(app, "resumed", attempt, count);
+        }
         "GUILD_CREATE" => {
             let guild = data["id"].str().to_owned();
             app.activity.allow(&guild);
@@ -472,9 +695,35 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
             }
         }
         "USER_UPDATE" => app.discord.cache.write().unwrap().user = data,
-        "MESSAGE_CREATE" => workers.message(data),
-        "INTERACTION_CREATE" => workers.interaction(data),
+        "MESSAGE_CREATE" => workers.message(app, data),
+        "INTERACTION_CREATE" => workers.interaction(app, data),
         _ => {}
+    }
+}
+
+fn log_ready(app: &App, event: &str, attempt: u64, count: u64) {
+    eprintln!(
+        "Discord Gateway {event} at_ms={} pid={} shard={} attempt={attempt} count={count}",
+        now_ms(),
+        std::process::id(),
+        app.config.shard_id
+    );
+}
+
+fn queue_drop(app: &App, queue: &str) {
+    let drops = {
+        let mut cache = app.discord.cache.write().unwrap();
+        cache.gateway.queue_drops += 1;
+        cache.gateway.queue_drops
+    };
+    // Avoid a log write for every dispatch during overload on the Gateway thread.
+    if drops.is_power_of_two() {
+        eprintln!(
+            "Discord Gateway queue_drop at_ms={} pid={} shard={} queue={queue} total={drops}",
+            now_ms(),
+            std::process::id(),
+            app.config.shard_id
+        );
     }
 }
 
@@ -485,6 +734,211 @@ fn cache_user(data: &Json) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    use crate::test_support::{app, database, dictionary, mock, store};
+
+    struct Script<'a> {
+        elapsed_ms: &'a Cell<u64>,
+        events: VecDeque<(u64, Event)>,
+        sent: Vec<Json>,
+    }
+
+    impl GatewaySocket for Script<'_> {
+        fn text(&mut self, text: &str) -> Result<(), String> {
+            self.sent.push(Json::parse(text.as_bytes()).unwrap());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Event, String> {
+            let (ms, event) = self.events.pop_front().expect("unexpected Gateway read");
+            self.elapsed_ms.set(ms);
+            Ok(event)
+        }
+    }
+
+    fn text(data: Json) -> Event {
+        Event::Text(data.encode().into_bytes())
+    }
+
+    fn hello() -> Event {
+        text(json!({"op": 10, "d": {"heartbeat_interval": 1000}}))
+    }
+
+    fn test_app() -> Arc<App> {
+        let (app, _) = mock(database(&[("words", dictionary())]), || app(store()));
+        // Do not make real REST requests from the READY command sync thread.
+        app.synced.store(true, Ordering::Relaxed);
+        Arc::new(app)
+    }
+
+    fn no_workers() -> Workers {
+        Workers {
+            messages: vec![],
+            interactions: vec![],
+            ai: vec![],
+            autocomplete: vec![],
+            threads: vec![],
+            shard_count: 1,
+        }
+    }
+
+    #[test]
+    fn reports_ack_and_then_a_missed_ack_without_changing_the_timeout() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events: [
+                (0, hello()),
+                (
+                    1_000,
+                    text(json!({"op": 0, "t": "READY", "s": 4, "d": {"session_id": "id"}})),
+                ),
+                (1_025, text(json!({"op": 11}))),
+                (2_000, text(json!({"op": 99}))),
+                (3_200, text(json!({"op": 99}))),
+            ]
+            .into(),
+            sent: Vec::new(),
+        };
+        let mut session = Session::default();
+        let reason = connection(&app, &no_workers(), &mut ws, &mut session, || {
+            start + Duration::from_millis(elapsed_ms.get())
+        })
+        .unwrap_err();
+        assert_eq!(reason.kind, "heartbeat_timeout");
+        assert_eq!(
+            reason.detail,
+            "interval_ms=1000 unacked_ms=1200 loop_late_ms=200"
+        );
+        assert_eq!(session.after_disconnect(&reason.action), "resume");
+        assert_eq!(
+            ws.sent
+                .iter()
+                .map(|data| data["op"].int())
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        assert_eq!(ws.sent[1]["d"].int(), 4);
+        let mut cache = app.discord.cache.write().unwrap();
+        assert_eq!(cache.ping, Some(25));
+        assert!(cache.gateway.last_ack_at_ms.is_some());
+        assert_eq!(cache.gateway.ready_count, 1);
+        cache.gateway.disconnected(&reason, 3200);
+        cache.gateway.begin(4000);
+        assert_eq!(cache.gateway.begin(5000), 2);
+        let status = cache.gateway.json(cache.ping);
+        assert_eq!(status["lastDisconnectReason"].str(), "heartbeat_timeout");
+        assert_eq!(status["lastDisconnectAtMs"].int(), 3200);
+        assert_eq!(status["reconnects"].int(), 1);
+        assert!(status["authMode"].is_null());
+    }
+
+    #[test]
+    fn distinguishes_resumable_and_expired_sessions_from_rate_limited_closes() {
+        let app = test_app();
+        for (event, kind, next, code) in [
+            (text(json!({"op": 7})), "gateway_reconnect", "resume", None),
+            (
+                text(json!({"op": 9, "d": true})),
+                "gateway_invalid_session",
+                "resume",
+                None,
+            ),
+            (
+                text(json!({"op": 9, "d": false})),
+                "gateway_invalid_session",
+                "identify",
+                None,
+            ),
+            (
+                Event::Close {
+                    code: 4008,
+                    reason: "Rate limited.".into(),
+                },
+                "gateway_rate_limited",
+                "resume",
+                Some(4008),
+            ),
+            (
+                Event::Close {
+                    code: 4009,
+                    reason: "Session timed out.".into(),
+                },
+                "gateway_session_lost",
+                "identify",
+                Some(4009),
+            ),
+            (
+                Event::Close {
+                    code: 4004,
+                    reason: "arbitrary untrusted text".into(),
+                },
+                "gateway_fatal_close",
+                "stop",
+                Some(4004),
+            ),
+        ] {
+            let start = Instant::now();
+            let elapsed_ms = Cell::new(0);
+            let mut ws = Script {
+                elapsed_ms: &elapsed_ms,
+                events: [
+                    (0, hello()),
+                    (1, text(json!({"op": 0, "t": "RESUMED", "s": 12}))),
+                    (2, event),
+                ]
+                .into(),
+                sent: Vec::new(),
+            };
+            let mut session = Session {
+                id: "id".into(),
+                sequence: Some(11),
+                resume_url: "wss://resume.example".into(),
+            };
+            let reason = connection(&app, &no_workers(), &mut ws, &mut session, || {
+                start + Duration::from_millis(elapsed_ms.get())
+            })
+            .unwrap_err();
+            assert_eq!(ws.sent[0]["op"].int(), 6);
+            assert_eq!(ws.sent[0]["d"]["seq"].int(), 11);
+            assert_eq!(reason.kind, kind);
+            assert_eq!(reason.close_code, code);
+            assert_eq!(session.after_disconnect(&reason.action), next);
+            assert_eq!(session.resumable(), next != "identify");
+            assert_eq!(session.resume_url.is_empty(), next == "identify");
+        }
+        let cache = app.discord.cache.read().unwrap();
+        assert_eq!(cache.gateway.resumed_count, 6);
+        assert_eq!(cache.gateway.auth, Some("resume"));
+        assert_eq!(close_reason_for_log("Rate limited."), "rate limited");
+        assert_eq!(
+            close_reason_for_log("token=example"),
+            "[unrecognized close text omitted]"
+        );
+    }
+
+    #[test]
+    fn current_backoff_restarts_after_each_long_attempt_even_during_repeated_failures() {
+        let secs = Duration::from_secs;
+        let mut backoff = secs(1);
+        for expected in [1, 2, 4, 8, 16, 30, 30] {
+            let (delay, next, reset) = retry_delay(backoff, secs(60));
+            assert_eq!(delay, secs(expected));
+            assert!(!reset);
+            backoff = next;
+        }
+        for _ in 0..3 {
+            let (delay, next, reset) = retry_delay(backoff, secs(61));
+            assert_eq!(delay, secs(1));
+            assert!(reset);
+            backoff = next;
+        }
+    }
 
     #[test]
     fn identify_names_the_shard_this_process_serves() {

@@ -31,6 +31,7 @@ pub struct Cache {
     pub application: String,
     pub ready: bool,
     pub ping: Option<u128>,
+    pub gateway: crate::gateway::Diagnostics,
     pub guilds: HashMap<String, Guild>,
 }
 
@@ -126,6 +127,29 @@ pub fn bits(value: &Json) -> u128 {
 }
 pub fn has(permissions: u128, required: u128) -> bool {
     permissions & ADMIN != 0 || permissions & required == required
+}
+
+// Return only constant labels; interaction and webhook paths embed credentials.
+fn route_label(path: &str) -> &'static str {
+    let (path, _) = path.split_once('?').unwrap_or((path, ""));
+    let mut parts = path.trim_start_matches('/').split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("gateway"), Some("bot"), _) => "/gateway/bot",
+        (Some("applications"), _, Some("commands")) => "/applications/:id/commands",
+        (Some("channels"), _, Some("messages")) => {
+            if parts.nth(1) == Some("reactions") {
+                "/channels/:id/messages/:id/reactions"
+            } else {
+                "/channels/:id/messages"
+            }
+        }
+        (Some("channels"), _, _) => "/channels/:id",
+        (Some("guilds"), _, _) => "/guilds/:id",
+        (Some("interactions"), _, _) => "/interactions/:id/:token/callback",
+        (Some("webhooks"), _, _) => "/webhooks/:id/:token",
+        (Some("users"), Some("@me"), _) => "/users/@me",
+        _ => "other",
+    }
 }
 
 impl Discord {
@@ -232,20 +256,30 @@ impl Discord {
                 return response.json();
             }
             let data = response.json().unwrap_or_default();
-            if response.code == 429 && attempt < 4 {
-                let duration = Duration::from_secs_f64(
-                    data["retry_after"]
-                        .decimal()
-                        .unwrap_or(1.0)
-                        .clamp(0.05, 60.0),
+            if response.code == 429 {
+                let retry_after = data["retry_after"]
+                    .decimal()
+                    .filter(|seconds| seconds.is_finite());
+                let global = data["global"].bool();
+                let duration =
+                    Duration::from_secs_f64(retry_after.unwrap_or(1.0).clamp(0.05, 60.0));
+                let retry_ms = (attempt < 4).then_some(duration.as_millis());
+                eprintln!(
+                    "Discord REST 429 at_ms={} pid={} method={method} route={} global={global} attempt={} retry_after_s={retry_after:?} retry_ms={retry_ms:?}",
+                    now_ms(),
+                    std::process::id(),
+                    route_label(path),
+                    attempt + 1
                 );
-                if auth && data["global"].bool() {
-                    let mut delay = self.global_delay.lock().unwrap();
-                    let until = Instant::now() + duration;
-                    *delay = Some(delay.unwrap_or(until).max(until));
+                if attempt < 4 {
+                    if auth && global {
+                        let mut delay = self.global_delay.lock().unwrap();
+                        let until = Instant::now() + duration;
+                        *delay = Some(delay.unwrap_or(until).max(until));
+                    }
+                    thread::sleep(duration);
+                    continue;
                 }
-                thread::sleep(duration);
-                continue;
             }
             return Err(format!(
                 "Discord {method}: HTTP {} {}",
@@ -520,6 +554,70 @@ pub fn clip(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Reply, mock};
+
+    #[test]
+    fn retries_a_global_429_and_tracks_the_global_deadline() {
+        let discord = Discord::test_client();
+        let (result, received) = mock(
+            vec![
+                Reply::json(
+                    "GET",
+                    "/api/v10/gateway/bot",
+                    429,
+                    json!({"retry_after": (Json::Num("0.05".into())), "global": true}),
+                ),
+                Reply::json(
+                    "GET",
+                    "/api/v10/gateway/bot",
+                    200,
+                    json!({"url": "wss://gateway.example"}),
+                ),
+            ],
+            || discord.rest("GET", "/gateway/bot", None),
+        );
+        assert_eq!(result.unwrap()["url"].str(), "wss://gateway.example");
+        assert_eq!(received.len(), 2);
+        assert!(discord.global_delay.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn repeated_route_429s_stop_after_five_attempts_without_setting_a_global_deadline() {
+        let discord = Discord::test_client();
+        let (result, received) = mock(
+            (0..5)
+                .map(|_| {
+                    Reply::json(
+                        "GET",
+                        "/api/v10/channels/123",
+                        429,
+                        json!({"retry_after": (Json::Num("0.05".into()))}),
+                    )
+                })
+                .collect(),
+            || discord.rest("GET", "/channels/123", None),
+        );
+        assert!(result.unwrap_err().contains("HTTP 429"));
+        assert_eq!(received.len(), 5);
+        assert!(discord.global_delay.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn rate_limit_labels_do_not_include_credentials_or_query_parameters() {
+        assert_eq!(
+            route_label("/interactions/123/secret/callback?with_response=true"),
+            "/interactions/:id/:token/callback"
+        );
+        assert_eq!(
+            route_label("/webhooks/123/secret/messages/@original"),
+            "/webhooks/:id/:token"
+        );
+        assert_eq!(
+            route_label("/channels/123/messages/456/reactions/emoji/@me"),
+            "/channels/:id/messages/:id/reactions"
+        );
+        assert_eq!(route_label("/secret/token"), "other");
+    }
 
     #[test]
     fn permissions_apply_everyone_combined_roles_then_member() {

@@ -71,6 +71,26 @@ Dùng cổng `PORT` trong `.env` nếu đã đổi cổng mặc định. Khi API
 
 Để cập nhật bản đã chạy bằng PM2, dừng tiến trình bằng `pm2 stop orenjineko`, tải và giải nén gói mới trong cùng thư mục, rồi chạy `pm2 restart orenjineko`. File `.env` được giữ trong thư mục cài đặt qua các lần cập nhật.
 
+#### Chẩn đoán khi Discord liên tục reconnect
+
+Trước khi restart, lưu trạng thái PM2 và đoạn log **từ trước lần rớt đầu tiên**, không chỉ các dòng báo rate limit. Với nhiều shard, thu log của từng shard trong cùng khoảng thời gian; xác minh mỗi `SHARD_ID` chỉ có một tiến trình và tất cả dùng cùng `SHARD_COUNT`. Giữ hoặc xoay vòng log sao cho còn dữ liệu ít nhất qua một chu kỳ lỗi (ví dụ 7 ngày trở lên nếu lỗi xuất hiện sau một tuần).
+
+```bash
+pm2 status
+pm2 describe orenjineko
+pm2 logs orenjineko --lines 300 --nostream
+curl -fsS http://127.0.0.1:3000/api/status
+```
+
+Dùng tên PM2/cổng của từng shard nếu khác mặc định. Đối chiếu PID, số lần restart và thời điểm trong log PM2 với `at_ms` (Unix mili giây), `shard` và `attempt` của bot. Có thể lưu định kỳ `/api/status` để theo dõi lịch sử; trường `gateway` chỉ giữ bộ đếm theo vòng đời tiến trình và mẫu cuối, không phải lịch sử đầy đủ. `/health` chỉ xác nhận web server còn trả lời.
+
+- `reason=heartbeat_timeout`: bot chưa **xử lý** được ACK trước hạn. So `last_rtt_ms`, `last_ack_at_ms` và `loop_late_ms`; timeout một mình không phân biệt được mất gói, ACK chậm hay luồng Gateway xử lý trễ. Khi `loop_late_ms` lớn, đối chiếu tải CPU/RAM và log hệ thống của VPS. RTT là mẫu của ACK gần nhất đã nhận, không phải RTT của heartbeat bị mất.
+- `reason=transport_connect` hoặc `reason=websocket_upgrade`: lỗi trước khi Gateway sẵn sàng; HTTP 429 tại Upgrade khác với REST 429. `reason=websocket_receive` là lỗi khi đọc WebSocket đang mở.
+- `close_code=Some(4008)` là rate limit trên Gateway; `4007`/`4009` hoặc `op=9 resumable=false` dẫn đến IDENTIFY mới. So `mode=identify` với `mode=resume`, cùng `retry_ms` và `backoff_reset`, trước khi kết luận về giới hạn IDENTIFY.
+- `Discord REST 429` ghi nhóm endpoint đã ẩn ID/token, `global`, `retry_after_s` và lần thử; dòng này không tự giải thích một lần rớt Gateway.
+
+Khi chia sẻ, chỉ gửi đoạn liên quan, kèm múi giờ nếu log PM2 dùng giờ địa phương. Không gửi `.env`, token hay output chứa biến môi trường.
+
 ### Cài mã nguồn và cơ sở dữ liệu
 
 Trên Ubuntu 24.04, cài thư viện hệ thống nếu máy chưa có:
