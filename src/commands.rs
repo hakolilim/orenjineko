@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::discord::{
     ADD_REACTIONS, COLOR, EPHEMERAL, Interaction, MANAGE_GUILD, READ_HISTORY, SEND_MESSAGES,
@@ -123,34 +124,272 @@ fn option(kind: u32, name: &str, description: &str, required: bool) -> Json {
     json!({"type": kind, "name": name, "description": description, "required": required})
 }
 
-pub fn interaction(app: &Arc<App>, data: Json) {
-    let mut event = Interaction::new(&app.discord, data);
+/// Owned gateway receipt metadata; never add lifecycle fields to Discord's JSON.
+pub struct ReceivedInteraction {
+    pub data: Json,
+    pub received_at: Instant,
+    pub deadline: Instant,
+}
+
+impl ReceivedInteraction {
+    pub fn new(data: Json) -> Self {
+        let received_at = Instant::now();
+        // Only validated snowflakes carry usable wall-clock age. Invalid IDs are rejected,
+        // rather than silently treating the Discord epoch as their creation time.
+        let remaining = data["id"]
+            .str()
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .and_then(|id| {
+                let created = u128::from(id >> 22) + 1_420_070_400_000;
+                let now = now_ms();
+                (created <= now.saturating_add(1000))
+                    .then(|| 2500u128.saturating_sub(now.saturating_sub(created)) as u64)
+            })
+            .unwrap_or(0);
+        Self {
+            data,
+            received_at,
+            deadline: received_at + Duration::from_millis(remaining),
+        }
+    }
+
+    pub fn is_ai(&self) -> bool {
+        self.data["type"].int() == 2 && self.data["data"]["name"].str() == "ai"
+    }
+
+    pub fn is_autocomplete(&self) -> bool {
+        self.data["type"].int() == 4
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    #[cfg(test)]
+    pub fn fresh(data: Json) -> Self {
+        let received_at = Instant::now();
+        Self {
+            data,
+            received_at,
+            deadline: received_at + Duration::from_millis(2500),
+        }
+    }
+
+    fn interaction(self, app: &App) -> Interaction<'_> {
+        Interaction::received(
+            &app.discord,
+            self.data,
+            self.received_at,
+            self.deadline,
+            crate::discord::AckState::Unattempted,
+            false,
+        )
+    }
+}
+
+pub struct PreparedInteraction {
+    data: Json,
+    received_at: Instant,
+    deadline: Instant,
+    state: crate::discord::AckState,
+    private: bool,
+}
+
+/// Called only by bounded ACK workers, after an execution slot has been reserved.
+/// Autocomplete is completed here and never consumes a slow execution slot.
+pub fn prepare(app: &Arc<App>, job: ReceivedInteraction) -> Option<PreparedInteraction> {
+    let received_at = job.received_at;
+    let deadline = job.deadline;
+    let mut event = job.interaction(app);
     let kind = event.data["type"].int();
     let command = event.data["data"]["name"].str().to_owned();
-    let result = if kind == 4 {
-        autocomplete(app, &mut event)
-    } else if kind == 3 {
+    let result: Result<bool, String> = (|| {
+        if kind == 4 {
+            autocomplete(app, &mut event)?;
+            return Ok(false);
+        }
+        if !matches!(kind, 2 | 3) {
+            return Ok(false);
+        }
+        if let Some(error) = validate(app, &event, &command) {
+            event.text(error, true)?;
+            return Ok(false);
+        }
+        if kind == 3 {
+            event.callback(6, json!({}))?;
+        } else {
+            match command.as_str() {
+                "help" => {
+                    event.reply(json!({"embeds": [(help())], "flags": SILENT}))?;
+                    return Ok(false);
+                }
+                "ping" => {
+                    event.reply(json!({"embeds": [{"author": {"name": "Đang kiểm tra ping..."}}], "flags": EPHEMERAL}))?;
+                }
+                "ai" => event.defer(matches!(event.option("visible"), Json::Bool(false)))?,
+                "broadcast" | "report" | "unblacklist" | "leave" => event.defer(true)?,
+                "stats" | "me" | "rank" | "server" | "set-channel" | "unset-channel" => {
+                    event.defer(false)?
+                }
+                _ => {
+                    event.text("Không tìm thấy lệnh này.", true)?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })();
+    match result {
+        Ok(true) => {
+            let (data, state, private) = event.into_parts();
+            Some(PreparedInteraction {
+                data,
+                received_at,
+                deadline,
+                state,
+                private,
+            })
+        }
+        Ok(false) => None,
+        Err(error) => {
+            eprintln!("ACK tương tác Discord ({command}): {error}");
+            // callback() has already recorded an uncertain/terminal outcome. No replay.
+            None
+        }
+    }
+}
+
+pub fn busy(app: &Arc<App>, job: ReceivedInteraction) {
+    let autocomplete = job.is_autocomplete();
+    let mut event = job.interaction(app);
+    let result = if autocomplete {
+        event.callback(8, json!({"choices": []}))
+    } else {
+        event.text("Bot đang bận. Vui lòng thử lại sau.", true)
+    };
+    if let Err(error) = result {
+        eprintln!("ACK tương tác bận: {error}");
+    }
+}
+
+pub fn execute(app: &Arc<App>, job: PreparedInteraction) {
+    let mut event = Interaction::received(
+        &app.discord,
+        job.data,
+        job.received_at,
+        job.deadline,
+        job.state,
+        job.private,
+    );
+    let kind = event.data["type"].int();
+    let command = event.data["data"]["name"].str().to_owned();
+    let result = if kind == 3 {
         moderate(app, &mut event)
-    } else if kind == 2 && command == "leave" {
+    } else if command == "leave" {
         leave(app, &mut event)
-    } else if kind == 2 {
+    } else {
         let guild = event.guild().to_owned();
         let Some(_activity) = app.activity.begin(&guild) else {
-            let _ = event.text(
+            if let Err(error) = event.text(
                 "Bot đang xoá dữ liệu và rời máy chủ này. Vui lòng thử lại sau.",
                 true,
-            );
+            ) {
+                eprintln!("Tương tác khi rời máy chủ: {error}");
+            }
             return;
         };
         slash(app, &mut event, &command)
-    } else {
-        return;
     };
     if let Err(error) = result {
         eprintln!("Tương tác Discord ({command}): {error}");
-        if kind != 4 {
-            event.error();
+        event.error();
+    }
+}
+
+/// Synchronous compatibility entry point. Production Gateway uses prepare/execute.
+#[cfg(test)]
+pub fn interaction(app: &Arc<App>, data: Json) {
+    if let Some(job) = prepare(app, ReceivedInteraction::fresh(data)) {
+        execute(app, job);
+    }
+}
+
+/// Payload/config-only validation: no store lock, HTTP request, drain or provider work.
+fn validate(app: &App, event: &Interaction, command: &str) -> Option<&'static str> {
+    if event.data["type"].int() == 3 {
+        if !in_report_channel(app, event) {
+            return Some("Nút duyệt chỉ dùng được trong kênh báo cáo.");
         }
+        let parts = event.data["data"]["custom_id"]
+            .str()
+            .split(':')
+            .collect::<Vec<_>>();
+        return if matches!(
+            parts.as_slice(),
+            ["report", "approve" | "reject", "add" | "report", _] | ["accept"] | ["decline"]
+        ) {
+            None
+        } else {
+            Some("Nút duyệt không hợp lệ.")
+        };
+    }
+    if event.guild().is_empty()
+        && matches!(
+            command,
+            "me" | "rank" | "server" | "set-channel" | "unset-channel" | "report" | "leave"
+        )
+    {
+        return Some("Lệnh này chỉ dùng được trong máy chủ.");
+    }
+    if matches!(command, "set-channel" | "unset-channel" | "leave") && !event.can_manage() {
+        return Some("Bạn cần có quyền `MANAGE_GUILD` để thực hiện thao tác này!");
+    }
+    match command {
+        "set-channel" | "unset-channel" if event.option("channel").str().is_empty() => {
+            Some("Vui lòng chọn một kênh văn bản.")
+        }
+        "ai" if !app.config.ai.enabled => Some("Tính năng AI hiện chưa được cấu hình!"),
+        "ai" if event.option("message").str().trim().is_empty() => Some("Vui lòng nhập câu hỏi."),
+        "broadcast" if app.config.report_channel.is_empty() => {
+            Some("Lệnh gửi tin hàng loạt hiện chưa được cấu hình.")
+        }
+        "broadcast" | "unblacklist" if !in_report_channel(app, event) => {
+            Some("Lệnh này chỉ dùng được trong kênh báo cáo.")
+        }
+        "broadcast" if event.option("message").str().trim().is_empty() => {
+            Some("Nội dung tin nhắn không được để trống.")
+        }
+        "report" if app.config.report_channel.is_empty() => {
+            Some("Tính năng báo cáo hiện không hoạt động!")
+        }
+        "unblacklist" if app.config.report_channel.is_empty() => {
+            Some("Tính năng blacklist hiện không hoạt động!")
+        }
+        "report" | "unblacklist" => {
+            let word = normalize_word(event.option("word").str());
+            if word.split_whitespace().count() != 2 || clip(&word, 500) != word {
+                Some("Cụm từ không hợp lệ.")
+            } else if command == "unblacklist"
+                && event.option("action").str() == "remove"
+                && !event.can_manage()
+            {
+                Some("Bạn cần có quyền admin để gỡ từ khỏi blacklist.")
+            } else {
+                None
+            }
+        }
+        "leave"
+            if (event.option("guild").opt_str().is_some()
+                || event.option("guild_id").opt_str().is_some())
+                && !in_report_channel(app, event) =>
+        {
+            Some(
+                "Tuỳ chọn `guild` chỉ dùng được trong kênh báo cáo đã cấu hình (`REPORT_CHANNEL`).",
+            )
+        }
+        _ => None,
     }
 }
 
@@ -164,13 +403,13 @@ fn slash(app: &App, event: &mut Interaction, command: &str) -> Result<(), String
         return event.text("Lệnh này chỉ dùng được trong máy chủ.", true);
     }
     match command {
-        "help" => event.reply(json!({"embeds": [(help())], "flags": SILENT})),
-        "stats" => event.reply(json!({"embeds": [(stats(app))], "flags": SILENT})),
-        "me" => event.reply(json!({"embeds": [(profile(app, event))]})),
-        "rank" => event.reply(json!({"embeds": [(ranking(app, event.guild()))]})),
+        "help" => event.edit(json!({"embeds": [(help())], "flags": SILENT})),
+        "stats" => event.edit(json!({"embeds": [(stats(app))], "flags": SILENT})),
+        "me" => event.edit(json!({"embeds": [(profile(app, event))]})),
+        "rank" => event.edit(json!({"embeds": [(ranking(app, event.guild()))]})),
         "server" => {
             let server = server(app, event)?;
-            event.reply(json!({"embeds": [server]}))
+            event.edit(json!({"embeds": [server]}))
         }
         "ping" => ping(app, event),
         "set-channel" => configure(app, event, true),
@@ -208,7 +447,6 @@ fn configure(app: &App, event: &mut Interaction, set: bool) -> Result<(), String
                 true,
             );
         }
-        event.defer(false)?;
         let result = app.store.lock().unwrap().unset(&channel)?;
         return event.edit_text(match result {
             Some(mode) => {
@@ -218,7 +456,6 @@ fn configure(app: &App, event: &mut Interaction, set: bool) -> Result<(), String
         });
     }
 
-    event.defer(false)?;
     let channel_data = match app.discord.channel(&guild, &channel) {
         Some(data) => data,
         None => app
@@ -466,8 +703,7 @@ fn ping(app: &App, event: &mut Interaction) -> Result<(), String> {
         (cached.user.clone(), cached.ping)
     };
     let icon = avatar(&user);
-    event.reply(json!({"embeds": [{"author": {"name": "Đang kiểm tra ping...", "icon_url": (&icon)}}], "flags": EPHEMERAL}))?;
-    let total = now_ms().saturating_sub(snowflake_ms(event.data["id"].str()));
+    let total = event.received_at.elapsed().as_millis();
     let ping = ping
         .map(|ms| format!("{ms} ms"))
         .unwrap_or_else(|| "Đang đo".into());
@@ -547,7 +783,6 @@ fn broadcast(app: &App, event: &mut Interaction) -> Result<(), String> {
     if message.trim().is_empty() {
         return event.text("Nội dung tin nhắn không được để trống.", true);
     }
-    event.defer(true)?;
     let channels = app.store.lock().unwrap().channel_configs();
     if channels.is_empty() {
         return event.edit_text("Hiện chưa có kênh nối từ hoặc đếm số nào được cấu hình.");
@@ -677,7 +912,6 @@ fn report(app: &App, event: &mut Interaction) -> Result<(), String> {
         {"type": 2, "style": 3, "label": "Đồng ý", "custom_id": (format!("report:approve:{kind}:{owner}"))},
         {"type": 2, "style": 4, "label": "Từ chối", "custom_id": (format!("report:reject:{kind}:{owner}"))}
     ]}]);
-    event.defer(true)?;
     app.discord
         .send(channel, json!({"embeds": [report], "components": buttons}))?;
     let action = if add { "thêm" } else { "báo cáo" };
@@ -705,7 +939,6 @@ fn moderate(app: &App, event: &mut Interaction) -> Result<(), String> {
     };
     let moderator = display_name(event.user(), &event.data["member"]).to_owned();
     let message_id = event.data["message"]["id"].str().to_owned();
-    event.callback(6, json!({}))?;
     let path = format!("/channels/{channel}/messages/{message_id}");
     let word;
     let blacklist;
@@ -827,7 +1060,6 @@ fn unblacklist(app: &App, event: &mut Interaction) -> Result<(), String> {
         );
         return event.reply(json!({"flags": EPHEMERAL, "embeds": [{"title": "Kết quả kiểm tra", "color": COLOR, "description": description}]}));
     }
-    event.defer(true)?;
     let removed = app.store.lock().unwrap().unblacklist(&word)?;
     if !removed {
         return event.edit_text(format!("**{word}** không nằm trong blacklist."));
@@ -964,7 +1196,6 @@ fn leave(app: &App, event: &mut Interaction) -> Result<(), String> {
             true,
         );
     };
-    event.defer(true)?;
     lock.drain();
     let channels = match app
         .discord
@@ -1090,6 +1321,205 @@ mod tests {
             "Chưa có ai chơi nối từ ở server này."
         );
         assert!(!result["fields"][0]["inline"].bool());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::test_support::{Reply, app, database, dictionary, mock, store};
+
+    fn test_app() -> Arc<App> {
+        mock(database(&[("words", dictionary())]), || {
+            Arc::new(app(store()))
+        })
+        .0
+    }
+
+    fn data(name: &str) -> Json {
+        json!({"type": 2, "id": "interaction", "token": "token", "application_id": "app",
+            "guild_id": "guild", "channel_id": "admin", "member": {"permissions": "32", "user": {"id": "user"}},
+            "data": {"name": name}})
+    }
+
+    fn callback(status: u16, body: Json) -> Reply {
+        Reply::json(
+            "POST",
+            "/api/v10/interactions/interaction/token/callback",
+            status,
+            body,
+        )
+    }
+
+    fn edit() -> Reply {
+        Reply::empty("PATCH", "/api/v10/webhooks/app/token/messages/@original")
+    }
+
+    #[test]
+    fn snowflake_age_is_deducted_and_invalid_or_old_receipts_expire() {
+        for id in [
+            "bad".to_owned(),
+            "0".to_owned(),
+            "1".to_owned(),
+            (((now_ms() - 1_420_070_400_000 - 3000) << 22).to_string()),
+        ] {
+            let mut data = data("stats");
+            data["id"] = id.into();
+            assert!(ReceivedInteraction::new(data).expired());
+        }
+        let mut data = data("stats");
+        data["id"] = ((now_ms() - 1_420_070_400_000 - 1000) << 22)
+            .to_string()
+            .into();
+        let job = ReceivedInteraction::new(data);
+        let budget = job.deadline.duration_since(job.received_at);
+        assert!(budget <= Duration::from_millis(1500));
+        assert!(budget >= Duration::from_millis(1400));
+    }
+
+    #[test]
+    fn stats_ack_does_not_wait_for_store_and_execution_edits_once() {
+        let app = test_app();
+        let guard = app.store.lock().unwrap();
+        let (prepared, requests) = mock(vec![callback(204, Json::Null)], || {
+            prepare(&app, ReceivedInteraction::fresh(data("stats")))
+        });
+        assert_eq!(requests[0].body["type"].int(), 5);
+        drop(guard);
+        let (_, requests) = mock(vec![edit()], || execute(&app, prepared.unwrap()));
+        assert!(!requests[0].body["embeds"].array().is_empty());
+    }
+
+    #[test]
+    fn failed_initial_ack_never_starts_execution_or_sends_another_callback() {
+        let app = test_app();
+        let mut ai_app = test_app();
+        Arc::get_mut(&mut ai_app).unwrap().config.ai.enabled = true;
+        for code in [10062, 40060] {
+            let (prepared, requests) = mock(
+                vec![callback(
+                    404,
+                    json!({"code": code, "message": "unknown interaction"}),
+                )],
+                || prepare(&app, ReceivedInteraction::fresh(data("stats"))),
+            );
+            assert!(prepared.is_none());
+            assert_eq!(requests.len(), 1);
+        }
+        let mut request = data("ai");
+        request["data"]["options"] = json!([{"name": "message", "value": "hello"}]);
+        let (prepared, requests) = mock(vec![callback(404, json!({"code": 10062}))], || {
+            prepare(&ai_app, ReceivedInteraction::fresh(request))
+        });
+        assert!(prepared.is_none());
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn expired_queue_receipt_cannot_callback_or_execute() {
+        let app = test_app();
+        let mut job = ReceivedInteraction::fresh(data("stats"));
+        job.deadline = Instant::now();
+        let (prepared, requests) = mock(vec![], || prepare(&app, job));
+        assert!(prepared.is_none());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn ping_initial_reply_is_private_and_patch_is_execution_work() {
+        let app = test_app();
+        let (prepared, requests) = mock(vec![callback(204, Json::Null)], || {
+            prepare(&app, ReceivedInteraction::fresh(data("ping")))
+        });
+        assert_eq!(requests[0].body["type"].int(), 4);
+        assert_eq!(requests[0].body["data"]["flags"].int(), 64);
+        let (_, requests) = mock(vec![edit()], || execute(&app, prepared.unwrap()));
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn help_and_autocomplete_finish_entirely_during_admission() {
+        let app = test_app();
+        for (kind, name, expected) in [(2, "help", 4), (4, "leave", 8)] {
+            let mut data = data(name);
+            data["type"] = kind.into();
+            let (prepared, requests) = mock(vec![callback(204, Json::Null)], || {
+                prepare(&app, ReceivedInteraction::fresh(data))
+            });
+            assert!(prepared.is_none());
+            assert_eq!(requests[0].body["type"].int(), expected);
+        }
+    }
+
+    #[test]
+    fn ai_visibility_and_payload_validation_are_preserved() {
+        let mut app = test_app();
+        Arc::get_mut(&mut app).unwrap().config.ai.enabled = true;
+        for visible in [true, false] {
+            let mut data = data("ai");
+            data["data"]["options"] = json!([
+                {"name": "message", "value": "hello"}, {"name": "visible", "value": visible}]);
+            let (prepared, requests) = mock(vec![callback(204, Json::Null)], || {
+                prepare(&app, ReceivedInteraction::fresh(data))
+            });
+            assert!(prepared.is_some());
+            assert_eq!(requests[0].body["type"].int(), 5);
+            assert_eq!(
+                requests[0].body["data"]["flags"].int(),
+                if visible { 0 } else { 64 }
+            );
+        }
+        let (prepared, requests) = mock(vec![callback(204, Json::Null)], || {
+            prepare(&app, ReceivedInteraction::fresh(data("ai")))
+        });
+        assert!(prepared.is_none());
+        assert_eq!(requests[0].body["type"].int(), 4);
+        assert_eq!(requests[0].body["data"]["flags"].int(), 64);
+    }
+
+    #[test]
+    fn store_validation_after_public_defer_is_not_leaked_into_original() {
+        let app = test_app();
+        let mut data = data("unset-channel");
+        data["data"]["options"] = json!([{"name": "channel", "value": "missing"}]);
+        let (_, requests) = mock(
+            vec![
+                callback(204, Json::Null),
+                edit(),
+                Reply::empty("POST", "/api/v10/webhooks/app/token"),
+                Reply::empty("DELETE", "/api/v10/webhooks/app/token/messages/@original"),
+            ],
+            || interaction(&app, data),
+        );
+        assert_eq!(requests[0].body["type"].int(), 5);
+        assert_eq!(requests[0].body["data"]["flags"].int(), 0);
+        assert!(!requests[1].body["content"].str().contains("missing"));
+        assert!(requests[2].body["content"].str().contains("missing"));
+        assert_eq!(requests[2].body["flags"].int(), 64);
+    }
+
+    #[test]
+    fn component_failure_uses_private_followup_not_shared_original_edit() {
+        let app = test_app();
+        let mut data = data("");
+        data["type"] = 3.into();
+        data["data"] = json!({"custom_id": "report:approve:add:user"});
+        data["message"] = json!({"id": "report"});
+        let (_, requests) = mock(
+            vec![
+                callback(204, Json::Null),
+                Reply::json(
+                    "GET",
+                    "/api/v10/channels/admin/messages/report",
+                    500,
+                    json!({"message": "failed"}),
+                ),
+                Reply::empty("POST", "/api/v10/webhooks/app/token"),
+            ],
+            || interaction(&app, data),
+        );
+        assert_eq!(requests[0].body["type"].int(), 6);
+        assert_eq!(requests[2].body["flags"].int(), 64);
     }
 }
 

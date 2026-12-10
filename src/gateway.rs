@@ -1,12 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::discord::Guild;
+use crate::discord::{Guild, now_ms};
 use crate::json::Json;
-use crate::websocket::{Event, WebSocket};
+use crate::websocket::{ConnectError, Event, WebSocket};
 use crate::{App, SHUTDOWN, commands, game};
 
 const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 15);
@@ -16,9 +16,9 @@ const IDENTIFY_SPACING: Duration = Duration::from_secs(5);
 
 struct Workers {
     messages: Vec<SyncSender<Json>>,
-    interactions: Vec<SyncSender<Json>>,
-    ai: Vec<SyncSender<Json>>,
-    autocomplete: Vec<SyncSender<Json>>,
+    interactions: Vec<SyncSender<commands::ReceivedInteraction>>,
+    ai: Vec<SyncSender<commands::ReceivedInteraction>>,
+    autocomplete: Vec<SyncSender<commands::ReceivedInteraction>>,
     threads: Vec<JoinHandle<()>>,
     shard_count: u64,
 }
@@ -36,9 +36,9 @@ impl Workers {
     fn new(app: &Arc<App>) -> Self {
         let mut threads = Vec::new();
         let messages = workers(app, 8, 128, game::message, &mut threads);
-        let interactions = workers(app, 8, 16, commands::interaction, &mut threads);
-        let ai = workers(app, 4, 4, commands::interaction, &mut threads);
-        let autocomplete = workers(app, 2, 8, commands::interaction, &mut threads);
+        let interactions = interaction_workers(app, 8, 16, &mut threads);
+        let ai = interaction_workers(app, 4, 4, &mut threads);
+        let autocomplete = autocomplete_workers(app, &mut threads);
         Self {
             messages,
             interactions,
@@ -49,31 +49,34 @@ impl Workers {
         }
     }
 
-    fn message(&self, data: Json) {
+    fn message(&self, app: &App, data: Json) {
         if data["author"]["bot"].bool() || data["guild_id"].str().is_empty() {
             return;
         }
         let id = data["guild_id"].str().parse::<u64>().unwrap_or_default();
         let channel = &self.messages[worker_index(id, self.shard_count, self.messages.len())];
         if channel.try_send(data).is_err() {
-            eprintln!("Hàng đợi tin nhắn Discord đã đầy");
+            queue_drop(app, "message");
         }
     }
 
-    fn interaction(&self, mut data: Json) {
-        let pool = match (data["type"].int(), data["data"]["name"].str()) {
-            (4, _) => &self.autocomplete,
-            (2, "ai") => &self.ai,
-            _ => &self.interactions,
+    fn interaction(&self, app: &App, data: Json) {
+        let mut job = commands::ReceivedInteraction::new(data);
+        let pool = if job.is_autocomplete() {
+            &self.autocomplete
+        } else if job.is_ai() {
+            &self.ai
+        } else {
+            &self.interactions
         };
         let start = crate::store::random_index(pool.len());
         for channel in pool.iter().cycle().skip(start).take(pool.len()) {
-            match channel.try_send(data) {
+            match channel.try_send(job) {
                 Ok(()) => return,
-                Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => data = value,
+                Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => job = value,
             }
         }
-        eprintln!("Hàng đợi tương tác Discord đã đầy");
+        queue_drop(app, "interaction_admission");
     }
 
     fn join(self) {
@@ -82,6 +85,130 @@ impl Workers {
             let _ = worker.join();
         }
     }
+}
+
+/// Counts both queued and executing jobs. A reservation is owned until execution
+/// finishes (or an ACK/enqueue fails), so no successfully deferred job loses its slot.
+struct Reservation(Arc<AtomicUsize>);
+impl Reservation {
+    fn acquire(used: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(used))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Execution {
+    send: SyncSender<(commands::PreparedInteraction, Reservation)>,
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+fn interaction_workers(
+    app: &Arc<App>,
+    size: usize,
+    capacity: usize,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Vec<SyncSender<commands::ReceivedInteraction>> {
+    let execution: Vec<Execution> = (0..size)
+        .map(|_| {
+            let (send, receive) =
+                sync_channel::<(commands::PreparedInteraction, Reservation)>(capacity);
+            let worker_app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok((job, _reservation)) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    commands::execute(&worker_app, job);
+                }
+            }));
+            Execution {
+                send,
+                used: Arc::new(AtomicUsize::new(0)),
+                limit: capacity,
+            }
+        })
+        .collect();
+    let execution = Arc::new(execution);
+    (0..size)
+        .map(|_| {
+            let (send, receive) = sync_channel::<commands::ReceivedInteraction>(capacity);
+            let execution = Arc::clone(&execution);
+            let app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    admit(&app, &execution, job);
+                }
+            }));
+            send
+        })
+        .collect()
+}
+
+fn admit(app: &Arc<App>, execution: &[Execution], job: commands::ReceivedInteraction) {
+    if job.expired() {
+        queue_drop(app, "interaction_expired");
+        return;
+    }
+    // Prefer idle/shorter workers instead of a random worker's long FIFO.
+    let mut candidates: Vec<_> = execution.iter().collect();
+    candidates.sort_by_key(|worker| worker.used.load(Ordering::Acquire));
+    let reserved = candidates.into_iter().find_map(|worker| {
+        Reservation::acquire(&worker.used, worker.limit).map(|permit| (worker, permit))
+    });
+    let Some((worker, permit)) = reserved else {
+        commands::busy(app, job);
+        return;
+    };
+    if let Some(prepared) = commands::prepare(app, job) {
+        // Reservation guarantees capacity; only shutdown/disconnection can fail.
+        if worker.send.try_send((prepared, permit)).is_err() {
+            queue_drop(app, "interaction_execution");
+        }
+    }
+}
+
+fn autocomplete_workers(
+    app: &Arc<App>,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Vec<SyncSender<commands::ReceivedInteraction>> {
+    (0..2)
+        .map(|_| {
+            let (send, receive) = sync_channel::<commands::ReceivedInteraction>(8);
+            let app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Autocomplete is a final type-8 callback and never enters execution.
+                    let _ = commands::prepare(&app, job);
+                }
+            }));
+            send
+        })
+        .collect()
 }
 
 fn workers(
@@ -119,12 +246,128 @@ impl Session {
     fn resumable(&self) -> bool {
         !self.id.is_empty() && self.sequence.is_some()
     }
+
+    fn after_disconnect(&mut self, action: &Action) -> &'static str {
+        match action {
+            Action::Fatal(_) => "stop",
+            Action::Identify => {
+                *self = Self::default();
+                "identify"
+            }
+            Action::Retry if self.resumable() => "resume",
+            Action::Retry => "identify",
+        }
+    }
 }
 
-enum Disconnect {
+#[derive(Default)]
+pub struct Diagnostics {
+    attempts: u64,
+    attempt_started_at_ms: Option<u128>,
+    auth: Option<&'static str>,
+    last_disconnect_at_ms: Option<u128>,
+    last_disconnect_reason: Option<&'static str>,
+    last_close_code: Option<u16>,
+    last_ack_at_ms: Option<u128>,
+    ready_count: u64,
+    resumed_count: u64,
+    queue_drops: u64,
+}
+
+impl Diagnostics {
+    pub fn json(&self, ping: Option<u128>) -> Json {
+        json!({
+            "reconnects": (self.attempts.saturating_sub(1)),
+            "attemptStartedAtMs": (self.attempt_started_at_ms), "authMode": (self.auth),
+            "lastDisconnectAtMs": (self.last_disconnect_at_ms),
+            "lastDisconnectReason": (self.last_disconnect_reason), "lastCloseCode": (self.last_close_code),
+            "lastHeartbeatAckAtMs": (self.last_ack_at_ms), "lastHeartbeatRttMs": ping,
+            "readyCount": (self.ready_count), "resumedCount": (self.resumed_count),
+            "queueDrops": (self.queue_drops)
+        })
+    }
+
+    fn begin(&mut self, at_ms: u128) -> u64 {
+        self.attempts += 1;
+        self.attempt_started_at_ms = Some(at_ms);
+        self.auth = None;
+        self.attempts
+    }
+
+    fn disconnected(&mut self, reason: &Disconnect, at_ms: u128) {
+        self.last_disconnect_at_ms = Some(at_ms);
+        self.last_disconnect_reason = Some(reason.kind);
+        self.last_close_code = reason.close_code;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
     Retry,
     Identify,
     Fatal(u16),
+}
+
+#[derive(Debug)]
+struct Disconnect {
+    kind: &'static str,
+    action: Action,
+    close_code: Option<u16>,
+    detail: String,
+}
+
+impl Disconnect {
+    fn retry(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            action: Action::Retry,
+            close_code: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn close(code: u16, reason: &str) -> Self {
+        let (kind, action) = match code {
+            4004 | 4010..=4014 => ("gateway_fatal_close", Action::Fatal(code)),
+            4007 | 4009 => ("gateway_session_lost", Action::Identify),
+            4008 => ("gateway_rate_limited", Action::Retry),
+            _ => ("gateway_close", Action::Retry),
+        };
+        Self {
+            kind,
+            action,
+            close_code: Some(code),
+            detail: close_reason_for_log(reason).into(),
+        }
+    }
+}
+
+// Close text is server-supplied. Preserve common Discord reasons in logs, but
+// never print arbitrary text (which can contain credentials or control codes).
+fn close_reason_for_log(reason: &str) -> &'static str {
+    match reason
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => "",
+        "rate limited" | "rate limit exceeded" => "rate limited",
+        "session timed out" | "session timeout" => "session timed out",
+        "invalid seq" | "invalid sequence" => "invalid sequence",
+        "authentication failed" => "authentication failed",
+        "not authenticated" => "not authenticated",
+        "already authenticated" => "already authenticated",
+        "invalid shard" => "invalid shard",
+        "sharding required" => "sharding required",
+        "invalid api version" => "invalid API version",
+        "invalid intent(s)" => "invalid intents",
+        "disallowed intent(s)" => "disallowed intents",
+        "unknown error" => "unknown error",
+        "unknown opcode" => "unknown opcode",
+        "decode error" => "decode error",
+        _ => "[unrecognized close text omitted]",
+    }
 }
 
 pub fn run(app: Arc<App>) -> Result<(), String> {
@@ -135,8 +378,12 @@ pub fn run(app: Arc<App>) -> Result<(), String> {
         .and_then(|info| {
             let (shard, count) = (app.config.shard_id, app.config.shard_count);
             let limits = Limits::from(&info);
-            eprintln!("Shard {shard}/{count}. {}", limits.describe(count));
-            pause(identify_delay(shard, limits.max_concurrency));
+            let delay = identify_delay(shard, limits.max_concurrency);
+            eprintln!(
+                "Discord Gateway startup at_ms={} pid={} shard={shard}/{count} max_concurrency={} identify_delay_ms={}. {}",
+                now_ms(), std::process::id(), limits.max_concurrency, delay.as_millis(), limits.describe(count)
+            );
+            pause(delay);
             connect_loop(&app, &workers, &limits.url)
         });
     SHUTDOWN.store(true, Ordering::Relaxed);
@@ -210,75 +457,167 @@ fn fatal_message(code: u16, shard_count: u32) -> String {
     format!("Discord Gateway từ chối phiên (mã {code}). {hint}")
 }
 
+// Keep the existing retry policy until production evidence identifies the trigger.
+fn retry_delay(backoff: Duration, attempt_elapsed: Duration) -> (Duration, Duration, bool) {
+    let reset = attempt_elapsed > Duration::from_secs(60);
+    let delay = if reset {
+        Duration::from_secs(1)
+    } else {
+        backoff
+    };
+    (delay, (delay * 2).min(Duration::from_secs(30)), reset)
+}
+
 fn connect_loop(app: &Arc<App>, workers: &Workers, gateway_url: &str) -> Result<(), String> {
     let mut session = Session::default();
-    let mut backoff = 1;
+    let mut backoff = Duration::from_secs(1);
+    let shard = app.config.shard_id;
+    let pid = std::process::id();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        let url = if session.resume_url.is_empty() {
-            gateway_url
+        let (url, url_kind) = if session.resume_url.is_empty() {
+            (gateway_url, "gateway")
         } else {
-            &session.resume_url
+            (&*session.resume_url, "resume")
         };
+        let at_ms = now_ms();
+        let attempt = app.discord.cache.write().unwrap().gateway.begin(at_ms);
+        let resumable = session.resumable();
+        eprintln!(
+            "Discord Gateway connect at_ms={at_ms} pid={pid} shard={shard} attempt={attempt} url_kind={url_kind} resumable={resumable}"
+        );
         let started = Instant::now();
-        let result = WebSocket::connect(url)
-            .and_then(|mut ws| connection(app, workers, &mut ws, &mut session));
-        app.discord.cache.write().unwrap().ready = false;
-        if SHUTDOWN.load(Ordering::Relaxed) {
-            break;
-        }
-        match result {
-            Ok(Disconnect::Fatal(code)) => {
-                return Err(fatal_message(code, app.config.shard_count));
+        let mut upgraded = None;
+        let result = match WebSocket::connect(url) {
+            Ok(mut ws) => {
+                upgraded = Some(Instant::now());
+                connection(app, workers, &mut ws, &mut session, Instant::now)
             }
-            Ok(Disconnect::Identify) => session = Session::default(),
-            Ok(Disconnect::Retry) => {}
-            Err(error) => eprintln!("Discord Gateway mất kết nối: {error}"),
+            Err(ConnectError::Transport(error)) => {
+                Err(Disconnect::retry("transport_connect", error))
+            }
+            Err(ConnectError::Upgrade(error)) => Err(Disconnect::retry("websocket_upgrade", error)),
+        };
+        let elapsed = started.elapsed();
+        let websocket_ms = upgraded.map(|upgraded| upgraded.elapsed().as_millis());
+        let at_ms = now_ms();
+        let (reason, auth, last_ack_at_ms, last_rtt_ms) = {
+            let mut cache = app.discord.cache.write().unwrap();
+            cache.ready = false;
+            match result {
+                Err(reason) if !SHUTDOWN.load(Ordering::Relaxed) => {
+                    cache.gateway.disconnected(&reason, at_ms);
+                    (
+                        reason,
+                        cache.gateway.auth,
+                        cache.gateway.last_ack_at_ms,
+                        cache.ping,
+                    )
+                }
+                _ => break,
+            }
+        };
+        let (delay, next, reset) = retry_delay(backoff, elapsed);
+        let next_mode = session.after_disconnect(&reason.action);
+        let delay_ms = if next_mode == "stop" {
+            0
+        } else {
+            delay.as_millis()
+        };
+        eprintln!(
+            "Discord Gateway disconnect at_ms={at_ms} pid={pid} shard={shard} attempt={attempt} reason={} close_code={:?} detail={:?} attempt_ms={} websocket_ms={websocket_ms:?} auth={auth:?} next={next_mode} retry_ms={delay_ms} backoff_reset={reset} last_ack_at_ms={last_ack_at_ms:?} last_rtt_ms={last_rtt_ms:?}",
+            reason.kind,
+            reason.close_code,
+            reason.detail,
+            elapsed.as_millis()
+        );
+        if let Action::Fatal(code) = reason.action {
+            return Err(fatal_message(code, app.config.shard_count));
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = 1;
-        }
-        pause(Duration::from_secs(backoff));
-        backoff = (backoff * 2).min(30);
+        pause(delay);
+        backoff = next;
     }
     Ok(())
+}
+
+trait GatewaySocket {
+    fn text(&mut self, text: &str) -> Result<(), String>;
+    fn receive(&mut self) -> Result<Event, String>;
+}
+
+impl GatewaySocket for WebSocket {
+    fn text(&mut self, text: &str) -> Result<(), String> {
+        WebSocket::text(self, text)
+    }
+
+    fn receive(&mut self) -> Result<Event, String> {
+        WebSocket::receive(self)
+    }
 }
 
 fn connection(
     app: &Arc<App>,
     workers: &Workers,
-    ws: &mut WebSocket,
+    ws: &mut impl GatewaySocket,
     session: &mut Session,
-) -> Result<Disconnect, String> {
+    clock: impl Fn() -> Instant,
+) -> Result<(), Disconnect> {
     let mut interval = Duration::from_secs(45);
-    let mut next_beat = Instant::now() + interval;
-    let mut waiting_for_ack = None;
+    let start = clock();
+    let mut next_beat = start + interval;
+    let mut waiting_for_ack = None::<Instant>;
     let mut received_hello = false;
-    let hello_deadline = Instant::now() + Duration::from_secs(15);
+    let hello_deadline = start + Duration::from_secs(15);
+    // A bounded last read lets buffered ACKs win over the watchdog, without allowing
+    // a continuous stream of dispatch events to postpone a genuinely lost ACK.
+    let mut ack_drain = None::<(Instant, usize)>;
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        let now = Instant::now();
+        let now = clock();
         if !received_hello && now >= hello_deadline {
-            return Err("Discord Gateway không gửi HELLO".into());
+            return Err(Disconnect::retry(
+                "hello_timeout",
+                "Discord Gateway không gửi HELLO",
+            ));
         }
         if now >= next_beat {
-            if waiting_for_ack.is_some() {
-                return Err("Discord Gateway không xác nhận heartbeat".into());
+            if let Some(sent) = waiting_for_ack {
+                let (started, reads) = ack_drain.get_or_insert((now, 0));
+                if *reads >= 64
+                    || now.saturating_duration_since(*started) >= Duration::from_millis(5)
+                {
+                    return Err(heartbeat_timeout(interval, sent, next_beat, now));
+                }
+                *reads += 1;
+            } else {
+                ack_drain = None;
+                heartbeat(ws, session)?;
+                waiting_for_ack = Some(clock());
+                next_beat = clock() + interval;
             }
-            heartbeat(ws, session)?;
-            waiting_for_ack = Some(now);
-            next_beat = now + interval;
         }
-        match ws.receive()? {
-            Event::Pending => thread::sleep(Duration::from_millis(15)),
-            Event::Close(code) => {
-                return Ok(match code {
-                    4004 | 4010..=4014 => Disconnect::Fatal(code),
-                    4007 | 4009 => Disconnect::Identify,
-                    _ => Disconnect::Retry,
-                });
+        match ws
+            .receive()
+            .map_err(|error| Disconnect::retry("websocket_receive", error))?
+        {
+            Event::Pending => {
+                let now = clock();
+                if let Some(sent) = waiting_for_ack.filter(|_| now >= next_beat) {
+                    return Err(heartbeat_timeout(interval, sent, next_beat, now));
+                }
+                let deadline = if received_hello {
+                    next_beat
+                } else {
+                    hello_deadline
+                };
+                thread::sleep(
+                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
             }
+            Event::Yield => {}
+            Event::Close { code, reason } => return Err(Disconnect::close(code, &reason)),
             Event::Text(payload) => {
-                let data = Json::parse(&payload)?;
+                let data = Json::parse(&payload)
+                    .map_err(|error| Disconnect::retry("gateway_parse", error))?;
                 if !data["s"].is_null() {
                     session.sequence = Some(data["s"].int());
                 }
@@ -286,35 +625,60 @@ fn connection(
                     0 => dispatch(app, workers, session, data["t"].str(), data["d"].clone()),
                     1 => {
                         heartbeat(ws, session)?;
-                        waiting_for_ack = Some(Instant::now());
+                        waiting_for_ack.get_or_insert_with(&clock);
                     }
-                    7 => return Ok(Disconnect::Retry),
+                    7 => return Err(Disconnect::retry("gateway_reconnect", "op=7")),
                     9 => {
-                        return Ok(if data["d"].bool() {
-                            Disconnect::Retry
-                        } else {
-                            Disconnect::Identify
-                        });
+                        let resumable = data["d"].bool();
+                        let mut reason = Disconnect::retry(
+                            "gateway_invalid_session",
+                            format!("op=9 resumable={resumable}"),
+                        );
+                        if !resumable {
+                            reason.action = Action::Identify;
+                        }
+                        return Err(reason);
                     }
                     10 => {
                         received_hello = true;
                         let ms =
                             data["d"]["heartbeat_interval"].int().clamp(1000, 300_000) as usize;
                         interval = Duration::from_millis(ms as u64);
-                        next_beat = Instant::now()
-                            + Duration::from_millis(crate::store::random_index(ms) as u64);
+                        next_beat =
+                            clock() + Duration::from_millis(crate::store::random_index(ms) as u64);
                         let token = &app.discord.token;
-                        let identify = if session.resumable() {
-                            json!({"op": 6, "d": {"token": token, "session_id": (&session.id), "seq": (session.sequence)}})
+                        let (mode, payload) = if session.resumable() {
+                            (
+                                "resume",
+                                json!({"op": 6, "d": {"token": token, "session_id": (&session.id), "seq": (session.sequence)}}),
+                            )
                         } else {
-                            identify(token, app.config.shard_id, app.config.shard_count)
+                            (
+                                "identify",
+                                identify(token, app.config.shard_id, app.config.shard_count),
+                            )
                         };
-                        ws.text(&identify.encode())?;
+                        let attempt = {
+                            let mut cache = app.discord.cache.write().unwrap();
+                            cache.gateway.auth = Some(mode);
+                            cache.gateway.attempts
+                        };
+                        eprintln!(
+                            "Discord Gateway auth at_ms={} pid={} shard={} attempt={attempt} mode={mode} heartbeat_interval_ms={ms}",
+                            now_ms(),
+                            std::process::id(),
+                            app.config.shard_id
+                        );
+                        ws.text(&payload.encode())
+                            .map_err(|error| Disconnect::retry("auth_write", error))?;
                     }
                     11 => {
                         if let Some(sent) = waiting_for_ack.take() {
-                            app.discord.cache.write().unwrap().ping =
-                                Some(sent.elapsed().as_millis());
+                            ack_drain = None;
+                            let rtt = (clock() - sent).as_millis();
+                            let mut cache = app.discord.cache.write().unwrap();
+                            cache.ping = Some(rtt);
+                            cache.gateway.last_ack_at_ms = Some(now_ms());
                         }
                     }
                     _ => {}
@@ -322,7 +686,24 @@ fn connection(
             }
         }
     }
-    Ok(Disconnect::Retry)
+    Ok(())
+}
+
+fn heartbeat_timeout(
+    interval: Duration,
+    sent: Instant,
+    deadline: Instant,
+    now: Instant,
+) -> Disconnect {
+    Disconnect::retry(
+        "heartbeat_timeout",
+        format!(
+            "interval_ms={} unacked_ms={} loop_late_ms={}",
+            interval.as_millis(),
+            now.saturating_duration_since(sent).as_millis(),
+            now.saturating_duration_since(deadline).as_millis()
+        ),
+    )
 }
 
 fn identify(token: &str, shard_id: u32, shard_count: u32) -> Json {
@@ -336,8 +717,9 @@ fn identify(token: &str, shard_id: u32, shard_count: u32) -> Json {
     }})
 }
 
-fn heartbeat(ws: &mut WebSocket, session: &Session) -> Result<(), String> {
+fn heartbeat(ws: &mut impl GatewaySocket, session: &Session) -> Result<(), Disconnect> {
     ws.text(&json!({"op": 1, "d": (session.sequence)}).encode())
+        .map_err(|error| Disconnect::retry("heartbeat_write", error))
 }
 
 fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &str, data: Json) {
@@ -357,14 +739,10 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
                 );
             }
             cache.ready = true;
+            cache.gateway.ready_count += 1;
+            let (attempt, count) = (cache.gateway.attempts, cache.gateway.ready_count);
             drop(cache);
-            eprintln!(
-                "Đã kết nối Discord với {} (shard {}/{}, {} máy chủ)",
-                data["user"]["username"].str(),
-                app.config.shard_id,
-                app.config.shard_count,
-                data["guilds"].array().len()
-            );
+            log_ready(app, "ready", attempt, count);
             // The command list is global, so one shard registers it. Every shard doing a
             // bulk overwrite at once only burns Discord's command-update rate limit.
             if app.config.shard_id == 0 && !app.synced.swap(true, Ordering::Relaxed) {
@@ -381,7 +759,14 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
                 });
             }
         }
-        "RESUMED" => app.discord.cache.write().unwrap().ready = true,
+        "RESUMED" => {
+            let mut cache = app.discord.cache.write().unwrap();
+            cache.ready = true;
+            cache.gateway.resumed_count += 1;
+            let (attempt, count) = (cache.gateway.attempts, cache.gateway.resumed_count);
+            drop(cache);
+            log_ready(app, "resumed", attempt, count);
+        }
         "GUILD_CREATE" => {
             let guild = data["id"].str().to_owned();
             app.activity.allow(&guild);
@@ -472,9 +857,35 @@ fn dispatch(app: &Arc<App>, workers: &Workers, session: &mut Session, event: &st
             }
         }
         "USER_UPDATE" => app.discord.cache.write().unwrap().user = data,
-        "MESSAGE_CREATE" => workers.message(data),
-        "INTERACTION_CREATE" => workers.interaction(data),
+        "MESSAGE_CREATE" => workers.message(app, data),
+        "INTERACTION_CREATE" => workers.interaction(app, data),
         _ => {}
+    }
+}
+
+fn log_ready(app: &App, event: &str, attempt: u64, count: u64) {
+    eprintln!(
+        "Discord Gateway {event} at_ms={} pid={} shard={} attempt={attempt} count={count}",
+        now_ms(),
+        std::process::id(),
+        app.config.shard_id
+    );
+}
+
+fn queue_drop(app: &App, queue: &str) {
+    let drops = {
+        let mut cache = app.discord.cache.write().unwrap();
+        cache.gateway.queue_drops += 1;
+        cache.gateway.queue_drops
+    };
+    // Avoid a log write for every dispatch during overload on the Gateway thread.
+    if drops.is_power_of_two() {
+        eprintln!(
+            "Discord Gateway queue_drop at_ms={} pid={} shard={} queue={queue} total={drops}",
+            now_ms(),
+            std::process::id(),
+            app.config.shard_id
+        );
     }
 }
 
@@ -485,6 +896,359 @@ fn cache_user(data: &Json) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    use crate::test_support::{app, database, dictionary, mock, store};
+
+    struct Script<'a> {
+        elapsed_ms: &'a Cell<u64>,
+        events: VecDeque<(u64, Event)>,
+        sent: Vec<Json>,
+    }
+
+    impl GatewaySocket for Script<'_> {
+        fn text(&mut self, text: &str) -> Result<(), String> {
+            self.sent.push(Json::parse(text.as_bytes()).unwrap());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Event, String> {
+            let Some((ms, event)) = self.events.pop_front() else {
+                return Ok(Event::Pending);
+            };
+            self.elapsed_ms.set(ms);
+            Ok(event)
+        }
+    }
+
+    fn text(data: Json) -> Event {
+        Event::Text(data.encode().into_bytes())
+    }
+
+    fn hello() -> Event {
+        text(json!({"op": 10, "d": {"heartbeat_interval": 1000}}))
+    }
+
+    fn test_app() -> Arc<App> {
+        let (app, _) = mock(database(&[("words", dictionary())]), || app(store()));
+        // Do not make real REST requests from the READY command sync thread.
+        app.synced.store(true, Ordering::Relaxed);
+        Arc::new(app)
+    }
+
+    fn no_workers() -> Workers {
+        Workers {
+            messages: vec![],
+            interactions: vec![],
+            ai: vec![],
+            autocomplete: vec![],
+            threads: vec![],
+            shard_count: 1,
+        }
+    }
+
+    #[test]
+    fn admission_acks_while_execution_is_blocked_and_releases_failed_slots() {
+        use crate::test_support::Reply;
+        let mut app = test_app();
+        Arc::get_mut(&mut app).unwrap().config.ai.enabled = true;
+        let (send, receive) = sync_channel(2);
+        let used = Arc::new(AtomicUsize::new(0));
+        let execution = [Execution {
+            send,
+            used: Arc::clone(&used),
+            limit: 2,
+        }];
+        let data = |id: &str| json!({"id": id, "token": "secret", "application_id": "app", "type": 2, "data": {"name": "ai", "options": [{"name": "message", "value": "hello"}]}});
+        let held = Reservation::acquire(&used, 2).unwrap(); // Simulate a slow running AI.
+        let (_, requests) = mock(
+            vec![Reply::empty(
+                "POST",
+                "/api/v10/interactions/next/secret/callback",
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("next")),
+                );
+            },
+        );
+        assert_eq!(requests[0].body["type"].int(), 5);
+        assert_eq!(used.load(Ordering::Acquire), 2);
+        let (_, requests) = mock(
+            vec![Reply::empty(
+                "POST",
+                "/api/v10/interactions/full/secret/callback",
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("full")),
+                );
+            },
+        );
+        assert_eq!(requests[0].body["type"].int(), 4);
+        assert_eq!(requests[0].body["data"]["flags"].int(), 64);
+        drop(receive.recv().unwrap());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        let (_, requests) = mock(
+            vec![Reply::json(
+                "POST",
+                "/api/v10/interactions/failed/secret/callback",
+                404,
+                json!({"code": 10062, "message": "Unknown interaction"}),
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("failed")),
+                );
+            },
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(receive.try_recv().is_err());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        let mut expired = commands::ReceivedInteraction::fresh(data("expired"));
+        expired.deadline = Instant::now();
+        mock(vec![], || admit(&app, &execution, expired));
+        drop(held);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reservations_are_bounded_and_released_on_every_exit() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let first = Reservation::acquire(&used, 1).unwrap();
+        assert!(Reservation::acquire(&used, 1).is_none());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        drop(first);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert!(Reservation::acquire(&used, 1).is_some());
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffered_ack_wins_at_deadline_and_op_one_preserves_oldest_send() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events: [
+                (0, hello()),
+                (1000, text(json!({"op": 11}))),
+                (1000, text(json!({"op": 99}))),
+                (1500, text(json!({"op": 1}))),
+                (2000, text(json!({"op": 99}))),
+                (2000, text(json!({"op": 11}))),
+                (2000, text(json!({"op": 7}))),
+            ]
+            .into(),
+            sent: Vec::new(),
+        };
+        let reason = connection(
+            &app,
+            &no_workers(),
+            &mut ws,
+            &mut Session::default(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+        )
+        .unwrap_err();
+        assert_eq!(reason.kind, "gateway_reconnect");
+        assert_eq!(app.discord.cache.read().unwrap().ping, Some(1000));
+        assert_eq!(ws.sent.iter().filter(|d| d["op"].int() == 1).count(), 3);
+    }
+
+    #[test]
+    fn continuous_events_cannot_postpone_a_lost_ack_forever() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut events = VecDeque::from([
+            (0, hello()),
+            (1000, text(json!({"op": 1}))),
+            (2000, text(json!({"op": 99}))),
+        ]);
+        for _ in 0..100 {
+            events.push_back((2000, text(json!({"op": 99}))));
+        }
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events,
+            sent: Vec::new(),
+        };
+        let reason = connection(
+            &app,
+            &no_workers(),
+            &mut ws,
+            &mut Session::default(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+        )
+        .unwrap_err();
+        assert_eq!(reason.kind, "heartbeat_timeout");
+        assert!(!ws.events.is_empty());
+        assert!(reason.detail.contains("unacked_ms=1000"));
+    }
+
+    #[test]
+    fn reports_ack_and_then_a_missed_ack_without_changing_the_timeout() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events: [
+                (0, hello()),
+                (
+                    1_000,
+                    text(json!({"op": 0, "t": "READY", "s": 4, "d": {"session_id": "id"}})),
+                ),
+                (1_025, text(json!({"op": 11}))),
+                (2_000, text(json!({"op": 99}))),
+                (3_200, text(json!({"op": 99}))),
+            ]
+            .into(),
+            sent: Vec::new(),
+        };
+        let mut session = Session::default();
+        let reason = connection(&app, &no_workers(), &mut ws, &mut session, || {
+            start + Duration::from_millis(elapsed_ms.get())
+        })
+        .unwrap_err();
+        assert_eq!(reason.kind, "heartbeat_timeout");
+        assert_eq!(
+            reason.detail,
+            "interval_ms=1000 unacked_ms=1200 loop_late_ms=200"
+        );
+        assert_eq!(session.after_disconnect(&reason.action), "resume");
+        assert_eq!(
+            ws.sent
+                .iter()
+                .map(|data| data["op"].int())
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        assert_eq!(ws.sent[1]["d"].int(), 4);
+        let mut cache = app.discord.cache.write().unwrap();
+        assert_eq!(cache.ping, Some(25));
+        assert!(cache.gateway.last_ack_at_ms.is_some());
+        assert_eq!(cache.gateway.ready_count, 1);
+        cache.gateway.disconnected(&reason, 3200);
+        cache.gateway.begin(4000);
+        assert_eq!(cache.gateway.begin(5000), 2);
+        let status = cache.gateway.json(cache.ping);
+        assert_eq!(status["lastDisconnectReason"].str(), "heartbeat_timeout");
+        assert_eq!(status["lastDisconnectAtMs"].int(), 3200);
+        assert_eq!(status["reconnects"].int(), 1);
+        assert!(status["authMode"].is_null());
+    }
+
+    #[test]
+    fn distinguishes_resumable_and_expired_sessions_from_rate_limited_closes() {
+        let app = test_app();
+        for (event, kind, next, code) in [
+            (text(json!({"op": 7})), "gateway_reconnect", "resume", None),
+            (
+                text(json!({"op": 9, "d": true})),
+                "gateway_invalid_session",
+                "resume",
+                None,
+            ),
+            (
+                text(json!({"op": 9, "d": false})),
+                "gateway_invalid_session",
+                "identify",
+                None,
+            ),
+            (
+                Event::Close {
+                    code: 4008,
+                    reason: "Rate limited.".into(),
+                },
+                "gateway_rate_limited",
+                "resume",
+                Some(4008),
+            ),
+            (
+                Event::Close {
+                    code: 4009,
+                    reason: "Session timed out.".into(),
+                },
+                "gateway_session_lost",
+                "identify",
+                Some(4009),
+            ),
+            (
+                Event::Close {
+                    code: 4004,
+                    reason: "arbitrary untrusted text".into(),
+                },
+                "gateway_fatal_close",
+                "stop",
+                Some(4004),
+            ),
+        ] {
+            let start = Instant::now();
+            let elapsed_ms = Cell::new(0);
+            let mut ws = Script {
+                elapsed_ms: &elapsed_ms,
+                events: [
+                    (0, hello()),
+                    (1, text(json!({"op": 0, "t": "RESUMED", "s": 12}))),
+                    (2, event),
+                ]
+                .into(),
+                sent: Vec::new(),
+            };
+            let mut session = Session {
+                id: "id".into(),
+                sequence: Some(11),
+                resume_url: "wss://resume.example".into(),
+            };
+            let reason = connection(&app, &no_workers(), &mut ws, &mut session, || {
+                start + Duration::from_millis(elapsed_ms.get())
+            })
+            .unwrap_err();
+            assert_eq!(ws.sent[0]["op"].int(), 6);
+            assert_eq!(ws.sent[0]["d"]["seq"].int(), 11);
+            assert_eq!(reason.kind, kind);
+            assert_eq!(reason.close_code, code);
+            assert_eq!(session.after_disconnect(&reason.action), next);
+            assert_eq!(session.resumable(), next != "identify");
+            assert_eq!(session.resume_url.is_empty(), next == "identify");
+        }
+        let cache = app.discord.cache.read().unwrap();
+        assert_eq!(cache.gateway.resumed_count, 6);
+        assert_eq!(cache.gateway.auth, Some("resume"));
+        assert_eq!(close_reason_for_log("Rate limited."), "rate limited");
+        assert_eq!(
+            close_reason_for_log("token=example"),
+            "[unrecognized close text omitted]"
+        );
+    }
+
+    #[test]
+    fn current_backoff_restarts_after_each_long_attempt_even_during_repeated_failures() {
+        let secs = Duration::from_secs;
+        let mut backoff = secs(1);
+        for expected in [1, 2, 4, 8, 16, 30, 30] {
+            let (delay, next, reset) = retry_delay(backoff, secs(60));
+            assert_eq!(delay, secs(expected));
+            assert!(!reset);
+            backoff = next;
+        }
+        for _ in 0..3 {
+            let (delay, next, reset) = retry_delay(backoff, secs(61));
+            assert_eq!(delay, secs(1));
+            assert!(reset);
+            backoff = next;
+        }
+    }
 
     #[test]
     fn identify_names_the_shard_this_process_serves() {

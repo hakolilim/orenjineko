@@ -14,21 +14,15 @@ const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 
 pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
     let config = &app.config.ai;
-    if !config.enabled {
-        return event.text("Tính năng AI hiện chưa được cấu hình!", true);
-    }
+    // Configuration and question validation, plus the visibility-preserving defer,
+    // are completed by commands::prepare before any execution/provider work.
     let question = event.option("message").str().to_owned();
-    if question.trim().is_empty() {
-        return event.text("Vui lòng nhập câu hỏi.", true);
-    }
     let system = event
         .option("system")
         .opt_str()
         .filter(|system| !system.is_empty())
         .unwrap_or(&config.prompt)
         .to_owned();
-    let private = matches!(event.option("visible"), Json::Bool(false));
-    event.defer(private)?;
     let _ = event.edit(json!({"embeds": [(answer(config, &question, "", true, 0, 1))]}));
 
     let context = match app.discord.rest(
