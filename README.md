@@ -15,6 +15,10 @@ Người duy trì: **hakolilim**. Để được hỗ trợ, báo lỗi hoặc y
 - Chat AI qua API tương thích OpenAI Chat Completions, có streaming và hỗ trợ ngữ cảnh hình ảnh.
 - Trang trạng thái, gợi ý nối từ, API trạng thái và hai trang chính sách công khai.
 
+## Cập nhật lên v1.2.0
+
+Xem [release note v1.2.0](RELEASE_NOTES.md) để biết thay đổi so với v1.1.2, hướng dẫn cập nhật PM2 (một hoặc nhiều shard), kiểm tra sau triển khai và quay lại binary cũ. Khi nâng từ v1.1.2, không cần đổi schema Supabase hoặc biến môi trường; giữ nguyên `.env` hiện có.
+
 ## Cài đặt và chạy
 
 ### Yêu cầu
