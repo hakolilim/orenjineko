@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,9 +16,9 @@ const IDENTIFY_SPACING: Duration = Duration::from_secs(5);
 
 struct Workers {
     messages: Vec<SyncSender<Json>>,
-    interactions: Vec<SyncSender<Json>>,
-    ai: Vec<SyncSender<Json>>,
-    autocomplete: Vec<SyncSender<Json>>,
+    interactions: Vec<SyncSender<commands::ReceivedInteraction>>,
+    ai: Vec<SyncSender<commands::ReceivedInteraction>>,
+    autocomplete: Vec<SyncSender<commands::ReceivedInteraction>>,
     threads: Vec<JoinHandle<()>>,
     shard_count: u64,
 }
@@ -36,9 +36,9 @@ impl Workers {
     fn new(app: &Arc<App>) -> Self {
         let mut threads = Vec::new();
         let messages = workers(app, 8, 128, game::message, &mut threads);
-        let interactions = workers(app, 8, 16, commands::interaction, &mut threads);
-        let ai = workers(app, 4, 4, commands::interaction, &mut threads);
-        let autocomplete = workers(app, 2, 8, commands::interaction, &mut threads);
+        let interactions = interaction_workers(app, 8, 16, &mut threads);
+        let ai = interaction_workers(app, 4, 4, &mut threads);
+        let autocomplete = autocomplete_workers(app, &mut threads);
         Self {
             messages,
             interactions,
@@ -60,20 +60,23 @@ impl Workers {
         }
     }
 
-    fn interaction(&self, app: &App, mut data: Json) {
-        let pool = match (data["type"].int(), data["data"]["name"].str()) {
-            (4, _) => &self.autocomplete,
-            (2, "ai") => &self.ai,
-            _ => &self.interactions,
+    fn interaction(&self, app: &App, data: Json) {
+        let mut job = commands::ReceivedInteraction::new(data);
+        let pool = if job.is_autocomplete() {
+            &self.autocomplete
+        } else if job.is_ai() {
+            &self.ai
+        } else {
+            &self.interactions
         };
         let start = crate::store::random_index(pool.len());
         for channel in pool.iter().cycle().skip(start).take(pool.len()) {
-            match channel.try_send(data) {
+            match channel.try_send(job) {
                 Ok(()) => return,
-                Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => data = value,
+                Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => job = value,
             }
         }
-        queue_drop(app, "interaction");
+        queue_drop(app, "interaction_admission");
     }
 
     fn join(self) {
@@ -82,6 +85,130 @@ impl Workers {
             let _ = worker.join();
         }
     }
+}
+
+/// Counts both queued and executing jobs. A reservation is owned until execution
+/// finishes (or an ACK/enqueue fails), so no successfully deferred job loses its slot.
+struct Reservation(Arc<AtomicUsize>);
+impl Reservation {
+    fn acquire(used: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(used))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Execution {
+    send: SyncSender<(commands::PreparedInteraction, Reservation)>,
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+fn interaction_workers(
+    app: &Arc<App>,
+    size: usize,
+    capacity: usize,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Vec<SyncSender<commands::ReceivedInteraction>> {
+    let execution: Vec<Execution> = (0..size)
+        .map(|_| {
+            let (send, receive) =
+                sync_channel::<(commands::PreparedInteraction, Reservation)>(capacity);
+            let worker_app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok((job, _reservation)) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    commands::execute(&worker_app, job);
+                }
+            }));
+            Execution {
+                send,
+                used: Arc::new(AtomicUsize::new(0)),
+                limit: capacity,
+            }
+        })
+        .collect();
+    let execution = Arc::new(execution);
+    (0..size)
+        .map(|_| {
+            let (send, receive) = sync_channel::<commands::ReceivedInteraction>(capacity);
+            let execution = Arc::clone(&execution);
+            let app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    admit(&app, &execution, job);
+                }
+            }));
+            send
+        })
+        .collect()
+}
+
+fn admit(app: &Arc<App>, execution: &[Execution], job: commands::ReceivedInteraction) {
+    if job.expired() {
+        queue_drop(app, "interaction_expired");
+        return;
+    }
+    // Prefer idle/shorter workers instead of a random worker's long FIFO.
+    let mut candidates: Vec<_> = execution.iter().collect();
+    candidates.sort_by_key(|worker| worker.used.load(Ordering::Acquire));
+    let reserved = candidates.into_iter().find_map(|worker| {
+        Reservation::acquire(&worker.used, worker.limit).map(|permit| (worker, permit))
+    });
+    let Some((worker, permit)) = reserved else {
+        commands::busy(app, job);
+        return;
+    };
+    if let Some(prepared) = commands::prepare(app, job) {
+        // Reservation guarantees capacity; only shutdown/disconnection can fail.
+        if worker.send.try_send((prepared, permit)).is_err() {
+            queue_drop(app, "interaction_execution");
+        }
+    }
+}
+
+fn autocomplete_workers(
+    app: &Arc<App>,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Vec<SyncSender<commands::ReceivedInteraction>> {
+    (0..2)
+        .map(|_| {
+            let (send, receive) = sync_channel::<commands::ReceivedInteraction>(8);
+            let app = Arc::clone(app);
+            threads.push(thread::spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Autocomplete is a final type-8 callback and never enters execution.
+                    let _ = commands::prepare(&app, job);
+                }
+            }));
+            send
+        })
+        .collect()
 }
 
 fn workers(
@@ -440,6 +567,9 @@ fn connection(
     let mut waiting_for_ack = None::<Instant>;
     let mut received_hello = false;
     let hello_deadline = start + Duration::from_secs(15);
+    // A bounded last read lets buffered ACKs win over the watchdog, without allowing
+    // a continuous stream of dispatch events to postpone a genuinely lost ACK.
+    let mut ack_drain = None::<(Instant, usize)>;
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let now = clock();
@@ -451,25 +581,39 @@ fn connection(
         }
         if now >= next_beat {
             if let Some(sent) = waiting_for_ack {
-                return Err(Disconnect::retry(
-                    "heartbeat_timeout",
-                    format!(
-                        "interval_ms={} unacked_ms={} loop_late_ms={}",
-                        interval.as_millis(),
-                        (now - sent).as_millis(),
-                        (now - next_beat).as_millis()
-                    ),
-                ));
+                let (started, reads) = ack_drain.get_or_insert((now, 0));
+                if *reads >= 64
+                    || now.saturating_duration_since(*started) >= Duration::from_millis(5)
+                {
+                    return Err(heartbeat_timeout(interval, sent, next_beat, now));
+                }
+                *reads += 1;
+            } else {
+                ack_drain = None;
+                heartbeat(ws, session)?;
+                waiting_for_ack = Some(clock());
+                next_beat = clock() + interval;
             }
-            heartbeat(ws, session)?;
-            waiting_for_ack = Some(now);
-            next_beat = now + interval;
         }
         match ws
             .receive()
             .map_err(|error| Disconnect::retry("websocket_receive", error))?
         {
-            Event::Pending => thread::sleep(Duration::from_millis(15)),
+            Event::Pending => {
+                let now = clock();
+                if let Some(sent) = waiting_for_ack.filter(|_| now >= next_beat) {
+                    return Err(heartbeat_timeout(interval, sent, next_beat, now));
+                }
+                let deadline = if received_hello {
+                    next_beat
+                } else {
+                    hello_deadline
+                };
+                thread::sleep(
+                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Event::Yield => {}
             Event::Close { code, reason } => return Err(Disconnect::close(code, &reason)),
             Event::Text(payload) => {
                 let data = Json::parse(&payload)
@@ -481,7 +625,7 @@ fn connection(
                     0 => dispatch(app, workers, session, data["t"].str(), data["d"].clone()),
                     1 => {
                         heartbeat(ws, session)?;
-                        waiting_for_ack = Some(clock());
+                        waiting_for_ack.get_or_insert_with(&clock);
                     }
                     7 => return Err(Disconnect::retry("gateway_reconnect", "op=7")),
                     9 => {
@@ -530,6 +674,7 @@ fn connection(
                     }
                     11 => {
                         if let Some(sent) = waiting_for_ack.take() {
+                            ack_drain = None;
                             let rtt = (clock() - sent).as_millis();
                             let mut cache = app.discord.cache.write().unwrap();
                             cache.ping = Some(rtt);
@@ -542,6 +687,23 @@ fn connection(
         }
     }
     Ok(())
+}
+
+fn heartbeat_timeout(
+    interval: Duration,
+    sent: Instant,
+    deadline: Instant,
+    now: Instant,
+) -> Disconnect {
+    Disconnect::retry(
+        "heartbeat_timeout",
+        format!(
+            "interval_ms={} unacked_ms={} loop_late_ms={}",
+            interval.as_millis(),
+            now.saturating_duration_since(sent).as_millis(),
+            now.saturating_duration_since(deadline).as_millis()
+        ),
+    )
 }
 
 fn identify(token: &str, shard_id: u32, shard_count: u32) -> Json {
@@ -753,7 +915,9 @@ mod tests {
         }
 
         fn receive(&mut self) -> Result<Event, String> {
-            let (ms, event) = self.events.pop_front().expect("unexpected Gateway read");
+            let Some((ms, event)) = self.events.pop_front() else {
+                return Ok(Event::Pending);
+            };
             self.elapsed_ms.set(ms);
             Ok(event)
         }
@@ -783,6 +947,152 @@ mod tests {
             threads: vec![],
             shard_count: 1,
         }
+    }
+
+    #[test]
+    fn admission_acks_while_execution_is_blocked_and_releases_failed_slots() {
+        use crate::test_support::Reply;
+        let mut app = test_app();
+        Arc::get_mut(&mut app).unwrap().config.ai.enabled = true;
+        let (send, receive) = sync_channel(2);
+        let used = Arc::new(AtomicUsize::new(0));
+        let execution = [Execution {
+            send,
+            used: Arc::clone(&used),
+            limit: 2,
+        }];
+        let data = |id: &str| json!({"id": id, "token": "secret", "application_id": "app", "type": 2, "data": {"name": "ai", "options": [{"name": "message", "value": "hello"}]}});
+        let held = Reservation::acquire(&used, 2).unwrap(); // Simulate a slow running AI.
+        let (_, requests) = mock(
+            vec![Reply::empty(
+                "POST",
+                "/api/v10/interactions/next/secret/callback",
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("next")),
+                );
+            },
+        );
+        assert_eq!(requests[0].body["type"].int(), 5);
+        assert_eq!(used.load(Ordering::Acquire), 2);
+        let (_, requests) = mock(
+            vec![Reply::empty(
+                "POST",
+                "/api/v10/interactions/full/secret/callback",
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("full")),
+                );
+            },
+        );
+        assert_eq!(requests[0].body["type"].int(), 4);
+        assert_eq!(requests[0].body["data"]["flags"].int(), 64);
+        drop(receive.recv().unwrap());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        let (_, requests) = mock(
+            vec![Reply::json(
+                "POST",
+                "/api/v10/interactions/failed/secret/callback",
+                404,
+                json!({"code": 10062, "message": "Unknown interaction"}),
+            )],
+            || {
+                admit(
+                    &app,
+                    &execution,
+                    commands::ReceivedInteraction::fresh(data("failed")),
+                );
+            },
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(receive.try_recv().is_err());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        let mut expired = commands::ReceivedInteraction::fresh(data("expired"));
+        expired.deadline = Instant::now();
+        mock(vec![], || admit(&app, &execution, expired));
+        drop(held);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reservations_are_bounded_and_released_on_every_exit() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let first = Reservation::acquire(&used, 1).unwrap();
+        assert!(Reservation::acquire(&used, 1).is_none());
+        assert_eq!(used.load(Ordering::Acquire), 1);
+        drop(first);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert!(Reservation::acquire(&used, 1).is_some());
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffered_ack_wins_at_deadline_and_op_one_preserves_oldest_send() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events: [
+                (0, hello()),
+                (1000, text(json!({"op": 11}))),
+                (1000, text(json!({"op": 99}))),
+                (1500, text(json!({"op": 1}))),
+                (2000, text(json!({"op": 99}))),
+                (2000, text(json!({"op": 11}))),
+                (2000, text(json!({"op": 7}))),
+            ]
+            .into(),
+            sent: Vec::new(),
+        };
+        let reason = connection(
+            &app,
+            &no_workers(),
+            &mut ws,
+            &mut Session::default(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+        )
+        .unwrap_err();
+        assert_eq!(reason.kind, "gateway_reconnect");
+        assert_eq!(app.discord.cache.read().unwrap().ping, Some(1000));
+        assert_eq!(ws.sent.iter().filter(|d| d["op"].int() == 1).count(), 3);
+    }
+
+    #[test]
+    fn continuous_events_cannot_postpone_a_lost_ack_forever() {
+        let app = test_app();
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0);
+        let mut events = VecDeque::from([
+            (0, hello()),
+            (1000, text(json!({"op": 1}))),
+            (2000, text(json!({"op": 99}))),
+        ]);
+        for _ in 0..100 {
+            events.push_back((2000, text(json!({"op": 99}))));
+        }
+        let mut ws = Script {
+            elapsed_ms: &elapsed_ms,
+            events,
+            sent: Vec::new(),
+        };
+        let reason = connection(
+            &app,
+            &no_workers(),
+            &mut ws,
+            &mut Session::default(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+        )
+        .unwrap_err();
+        assert_eq!(reason.kind, "heartbeat_timeout");
+        assert!(!ws.events.is_empty());
+        assert!(reason.detail.contains("unacked_ms=1000"));
     }
 
     #[test]

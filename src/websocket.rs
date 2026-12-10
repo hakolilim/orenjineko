@@ -15,8 +15,13 @@ unsafe extern "C" {
 
 pub enum Event {
     Text(Vec<u8>),
-    Close { code: u16, reason: String },
+    Close {
+        code: u16,
+        reason: String,
+    },
     Pending,
+    /// Work budget exhausted; buffered bytes may still contain a Gateway ACK.
+    Yield,
 }
 
 pub enum ConnectError {
@@ -24,8 +29,22 @@ pub enum ConnectError {
     Upgrade(String),
 }
 
-pub struct WebSocket {
-    socket: Socket,
+pub(crate) trait SocketIo {
+    fn send(&mut self, data: &[u8]) -> Result<usize, String>;
+    fn receive(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, String>;
+}
+
+impl SocketIo for Socket {
+    fn send(&mut self, data: &[u8]) -> Result<usize, String> {
+        Socket::send(self, data)
+    }
+    fn receive(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, String> {
+        Socket::receive(self, buffer)
+    }
+}
+
+pub struct WebSocket<S = Socket> {
+    socket: S,
     buffer: Vec<u8>,
     fragments: Option<Vec<u8>>,
     entropy: File,
@@ -56,7 +75,9 @@ impl WebSocket {
         };
         Ok((ws, host, path))
     }
+}
 
+impl<S: SocketIo> WebSocket<S> {
     fn upgrade(&mut self, host: &str, path: &str) -> Result<(), String> {
         let mut nonce = [0; 16];
         self.entropy
@@ -90,19 +111,8 @@ impl WebSocket {
         }
     }
 
-    fn write(&mut self, mut bytes: &[u8]) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !bytes.is_empty() {
-            let written = self.socket.send(bytes)?;
-            bytes = &bytes[written..];
-            if written == 0 {
-                if Instant::now() > deadline {
-                    return Err("WebSocket gửi quá hạn".into());
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        Ok(())
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        write_with(&mut self.socket, bytes, Instant::now, thread::sleep)
     }
 
     fn read(&mut self) -> Result<bool, String> {
@@ -131,7 +141,11 @@ impl WebSocket {
     }
 
     pub fn receive(&mut self) -> Result<Event, String> {
-        loop {
+        let started = Instant::now();
+        for _ in 0..64 {
+            if started.elapsed() >= Duration::from_millis(2) {
+                return Ok(Event::Yield);
+            }
             let Some((fin, opcode, start, end)) = frame(&self.buffer)? else {
                 if !self.read()? {
                     return Ok(Event::Pending);
@@ -165,7 +179,31 @@ impl WebSocket {
                 _ => return Err("WebSocket opcode không hỗ trợ".into()),
             }
         }
+        Ok(Event::Yield)
     }
+}
+
+fn write_with(
+    socket: &mut impl SocketIo,
+    mut bytes: &[u8],
+    clock: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> Result<(), String> {
+    let deadline = clock() + Duration::from_secs(5);
+    while !bytes.is_empty() {
+        if clock() >= deadline {
+            return Err("WebSocket gửi quá hạn".into());
+        }
+        let written = socket.send(bytes)?;
+        bytes = &bytes[written..];
+        if written == 0 {
+            sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(clock())));
+        }
+    }
+    if clock() >= deadline {
+        return Err("WebSocket gửi quá hạn".into());
+    }
+    Ok(())
 }
 
 fn close_event(payload: &[u8]) -> Event {
@@ -301,6 +339,74 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    struct FakeSocket<'a> {
+        reads: VecDeque<Vec<u8>>,
+        elapsed: &'a Cell<u64>,
+        slow_send: bool,
+    }
+    impl SocketIo for FakeSocket<'_> {
+        fn send(&mut self, data: &[u8]) -> Result<usize, String> {
+            if self.slow_send {
+                self.elapsed.set(self.elapsed.get() + 1000);
+                Ok(data.len().min(1))
+            } else {
+                Ok(data.len())
+            }
+        }
+        fn receive(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, String> {
+            let Some(bytes) = self.reads.pop_front() else {
+                return Ok(None);
+            };
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(Some(bytes.len()))
+        }
+    }
+
+    #[test]
+    fn partial_writes_cannot_extend_the_send_deadline() {
+        let elapsed = Cell::new(0);
+        let start = Instant::now();
+        let mut socket = FakeSocket {
+            reads: VecDeque::new(),
+            elapsed: &elapsed,
+            slow_send: true,
+        };
+        let error = write_with(
+            &mut socket,
+            &[0; 10],
+            || start + Duration::from_millis(elapsed.get()),
+            |_| panic!("progress must not sleep"),
+        )
+        .unwrap_err();
+        assert_eq!(error, "WebSocket gửi quá hạn");
+        assert_eq!(elapsed.get(), 5000);
+    }
+
+    #[test]
+    fn control_frame_budget_yields_without_losing_fragments() {
+        let elapsed = Cell::new(0);
+        let mut buffer = vec![0x01, 1, b'H']; // Non-final text fragment.
+        for _ in 0..80 {
+            buffer.extend_from_slice(&[0x8a, 0]);
+        }
+        buffer.extend_from_slice(&[0x80, 1, b'i']);
+        let mut ws = WebSocket {
+            socket: FakeSocket {
+                reads: VecDeque::new(),
+                elapsed: &elapsed,
+                slow_send: false,
+            },
+            buffer,
+            fragments: None,
+            entropy: File::open("/dev/urandom").unwrap(),
+        };
+        assert!(matches!(ws.receive().unwrap(), Event::Yield));
+        assert_eq!(ws.fragments.as_deref(), Some(b"H".as_slice()));
+        assert!(matches!(ws.receive().unwrap(), Event::Text(bytes) if bytes == b"Hi"));
+    }
 
     #[test]
     fn preserves_close_code_and_reason_for_gateway_diagnostics() {

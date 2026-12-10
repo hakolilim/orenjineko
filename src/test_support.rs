@@ -16,6 +16,8 @@ pub struct Reply {
     pub path: String,
     pub status: u16,
     pub body: Vec<u8>,
+    pub error: Option<String>,
+    pub delay: Duration,
 }
 
 impl Reply {
@@ -29,7 +31,18 @@ impl Reply {
             } else {
                 body.encode().into_bytes()
             },
+            error: None,
+            delay: Duration::ZERO,
         }
+    }
+    pub fn transport_error(method: &'static str, path: impl Into<String>, code: i32) -> Self {
+        let mut reply = Self::empty(method, path);
+        reply.error = Some(format!("HTTP {code}: injected transport failure"));
+        reply
+    }
+    pub fn delayed(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
     pub fn empty(method: &'static str, path: impl Into<String>) -> Self {
         Self::json(method, path, 204, Json::Null)
@@ -40,6 +53,8 @@ pub struct Received {
     pub path: String,
     pub body: Json,
     pub headers: Vec<String>,
+    pub timeout: Duration,
+    pub raw_body: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -90,10 +105,31 @@ pub fn try_request(
             path: reply.path,
             body: request
                 .body
-                .map(|body| Json::parse(body).unwrap())
+                .map(|body| {
+                    if request
+                        .headers
+                        .iter()
+                        .any(|header| header.starts_with("Content-Type: multipart/form-data;"))
+                    {
+                        Json::Null
+                    } else {
+                        Json::parse(body).unwrap()
+                    }
+                })
                 .unwrap_or_default(),
             headers: request.headers.to_vec(),
+            timeout: request.timeout,
+            raw_body: request.body.unwrap_or_default().to_vec(),
         });
+        if !reply.delay.is_zero() {
+            std::thread::sleep(reply.delay.min(request.timeout));
+        }
+        if reply.delay >= request.timeout {
+            return Some(Err("HTTP 28: injected request timeout".into()));
+        }
+        if let Some(error) = reply.error {
+            return Some(Err(error));
+        }
         if !reply.body.is_empty() && !write(&reply.body) {
             return Some(Err("HTTP 23: callback kết thúc trước khi đọc hết".into()));
         }

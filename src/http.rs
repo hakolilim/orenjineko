@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::{error::Error, fmt};
 
 use crate::json::Json;
 
@@ -48,6 +49,70 @@ const REDIR_PROTOCOLS: c_int = 182;
 const HTTP_PROTOCOLS: c_long = (1 << 0) | (1 << 1);
 const RESPONSE_CODE: c_int = 0x200002;
 const AGAIN: c_int = 81;
+const NAMELOOKUP_TIME: c_int = 0x300003;
+const CONNECT_TIME: c_int = 0x300004;
+const APPCONNECT_TIME: c_int = 0x300021;
+const STARTTRANSFER_TIME: c_int = 0x300011;
+const TOTAL_TIME: c_int = 0x300006;
+
+/// Cumulative libcurl phase times. Missing values are unavailable, not zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timings {
+    pub dns: Option<Duration>,
+    pub connect: Option<Duration>,
+    pub tls: Option<Duration>,
+    pub first_byte: Option<Duration>,
+    pub total: Option<Duration>,
+}
+
+impl fmt::Display for Timings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "dns_ms={:?} connect_ms={:?} tls_ms={:?} first_byte_ms={:?} total_ms={:?}",
+            self.dns.map(|time| time.as_millis()),
+            self.connect.map(|time| time.as_millis()),
+            self.tls.map(|time| time.as_millis()),
+            self.first_byte.map(|time| time.as_millis()),
+            self.total.map(|time| time.as_millis()),
+        )
+    }
+}
+
+/// Opt-in structured failures; Display preserves the legacy `HTTP 28:` prefix.
+#[derive(Debug)]
+pub struct TransportError {
+    pub curl_code: Option<i32>,
+    pub timings: Timings,
+    message: String,
+}
+
+impl From<String> for TransportError {
+    fn from(message: String) -> Self {
+        let curl_code = message
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(code, _)| code.parse().ok());
+        Self {
+            curl_code,
+            timings: Timings::default(),
+            message,
+        }
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for TransportError {}
+
+pub struct DetailedResponse {
+    pub response: Response,
+    pub timings: Timings,
+}
 
 struct Easy(*mut c_void);
 
@@ -75,6 +140,23 @@ impl Easy {
 
     fn perform(&self) -> Result<(), String> {
         check(unsafe { curl_easy_perform(self.0) })
+    }
+
+    fn timings(&self) -> Timings {
+        let duration = |info| {
+            let mut seconds = 0.0_f64;
+            let code = unsafe { curl_easy_getinfo(self.0, info, &mut seconds as *mut f64) };
+            (code == 0)
+                .then(|| Duration::try_from_secs_f64(seconds).ok())
+                .flatten()
+        };
+        Timings {
+            dns: duration(NAMELOOKUP_TIME),
+            connect: duration(CONNECT_TIME),
+            tls: duration(APPCONNECT_TIME),
+            first_byte: duration(STARTTRANSFER_TIME),
+            total: duration(TOTAL_TIME),
+        }
     }
 
     fn code(&self) -> Result<u16, String> {
@@ -162,34 +244,59 @@ unsafe extern "C" fn receive(
 
 impl Request<'_> {
     pub fn send(&self) -> Result<Response, String> {
+        self.send_detailed()
+            .map(|result| result.response)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn send_detailed(&self) -> Result<DetailedResponse, TransportError> {
         let mut body = Vec::new();
-        let code = self.stream(&mut |bytes| {
+        let (code, timings) = self.stream_detailed(&mut |bytes| {
             if body.len() + bytes.len() > 32 * 1024 * 1024 {
                 return false;
             }
             body.extend_from_slice(bytes);
             true
         })?;
-        Ok(Response { code, body })
+        Ok(DetailedResponse {
+            response: Response { code, body },
+            timings,
+        })
     }
 
     pub fn stream(&self, write: &mut dyn FnMut(&[u8]) -> bool) -> Result<u16, String> {
+        self.stream_detailed(write)
+            .map(|(code, _)| code)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn stream_detailed(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(u16, Timings), TransportError> {
         #[cfg(test)]
         if let Some(response) = crate::test_support::try_request(self, write) {
-            return response;
+            return response
+                .map(|code| (code, Timings::default()))
+                .map_err(TransportError::from);
         }
         HANDLE.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_none() {
-                *slot = Some(Easy::new()?);
+                *slot = Some(Easy::new().map_err(TransportError::from)?);
             }
             let easy = slot.as_ref().unwrap();
-            // Clear any borrowed pointers before returning. The connection cache survives resets.
+            // Read diagnostics before reset; borrowed request pointers must not survive it.
             let result = self.transfer(easy, write);
+            let timings = easy.timings();
             unsafe {
                 curl_easy_reset(easy.0);
             }
-            result
+            result.map(|code| (code, timings)).map_err(|message| {
+                let mut error = TransportError::from(message);
+                error.timings = timings;
+                error
+            })
         })
     }
 
@@ -251,7 +358,17 @@ impl Socket {
         easy.long(HTTP_VERSION, 2)?; // CURL_HTTP_VERSION_1_1
         easy.long(NOSIGNAL, 1)?;
         easy.long(TIMEOUT_MS, 10_000)?;
-        easy.perform()?;
+        if let Err(error) = easy.perform() {
+            let error = TransportError::from(error);
+            // Never log the URL, headers, or server-supplied text.
+            eprintln!(
+                "Gateway socket.connect transport curl_code={:?} {}",
+                error.curl_code,
+                easy.timings()
+            );
+            return Err(error.to_string());
+        }
+        eprintln!("Gateway socket.connect connected {}", easy.timings());
         Ok(Self(easy))
     }
 
@@ -303,4 +420,66 @@ pub fn decode_component(value: &str) -> Option<String> {
         });
     }
     String::from_utf8(result).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Reply, mock};
+
+    fn request() -> Request<'static> {
+        Request {
+            method: "GET",
+            url: "http://localhost/test",
+            headers: &[],
+            body: None,
+            timeout: Duration::from_millis(250),
+            redirects: false,
+        }
+    }
+
+    #[test]
+    fn detailed_errors_are_typed_but_legacy_errors_keep_the_http_28_prefix() {
+        let (result, received) = mock(vec![Reply::transport_error("GET", "/test", 28)], || {
+            request().send_detailed()
+        });
+        let error = result.err().unwrap();
+        assert_eq!(error.curl_code, Some(28));
+        assert!(error.to_string().starts_with("HTTP 28:"));
+        assert_eq!(received[0].timeout, Duration::from_millis(250));
+        let (result, _) = mock(vec![Reply::transport_error("GET", "/test", 28)], || {
+            request().send()
+        });
+        assert!(result.err().unwrap().starts_with("HTTP 28:"));
+    }
+
+    #[test]
+    fn http_status_is_a_response_not_a_transport_error() {
+        let (result, _) = mock(
+            vec![Reply::json(
+                "GET",
+                "/test",
+                503,
+                json!({"message": "unavailable"}),
+            )],
+            || request().send_detailed(),
+        );
+        let result = result.unwrap();
+        assert_eq!(result.response.code, 503);
+        assert!(!result.response.success());
+        assert_eq!(
+            result.response.json().unwrap()["message"].str(),
+            "unavailable"
+        );
+        assert!(result.timings.total.is_none());
+    }
+
+    #[test]
+    fn stream_keeps_legacy_callback_error_and_detailed_code() {
+        let (result, _) = mock(
+            vec![Reply::json("GET", "/test", 200, json!({"value": 1}))],
+            || request().stream_detailed(&mut |_| false),
+        );
+        assert_eq!(result.err().unwrap().curl_code, Some(23));
+    }
 }
