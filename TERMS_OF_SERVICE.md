@@ -1,6 +1,6 @@
 # OrenjiNeko Terms of Service
 
-Last updated: November 21, 2026.
+Last updated: December 14, 2026.
 
 ## Acceptance of These Terms
 
@@ -10,9 +10,9 @@ You must meet the age and eligibility requirements in the [Discord Terms of Serv
 
 ## Features and Administrative Permissions
 
-OrenjiNeko provides word-chain games against other players or the bot, counting games, leaderboards, statistics, word reports and suggestions, and the `/ai` command when configured. Features may depend on Discord permissions, the operator's configuration, and third-party service availability.
+OrenjiNeko provides word-chain games against other players or the bot, counting games, leaderboards, statistics, word reports and suggestions, and AI chat through `/ai` or a real Discord mention of the bot when configured. Features may depend on Discord permissions, the operator's configuration, and third-party service availability.
 
-The person adding the bot and the server administrators are responsible for choosing appropriate channels, granting suitable permissions, and informing members about how the bot processes data, particularly context used by `/ai`. Configuration commands and `/leave` require the Manage Server permission. Some operational tools are restricted to a designated report channel. Members with access to that channel can use `/broadcast` to send announcements to all configured game channels.
+The person adding the bot and the server administrators are responsible for choosing appropriate channels, granting suitable permissions, and informing members about how the bot processes data, particularly context used by `/ai` and mention-based AI. Configuration commands and `/leave` require the Manage Server permission. Some operational tools are restricted to a designated report channel. Members with access to that channel can use `/broadcast` to send announcements to all configured game channels.
 
 `!start` starts a word-chain round; `!stop` ends an active round and starts a new one. In the current version, both commands can be used by members who can send messages in the game channel. Do not repeatedly reset rounds to disrupt other players.
 
@@ -28,9 +28,11 @@ The maintainer may restrict or discontinue access for users or servers that abus
 
 ## AI Features
 
-When you use `/ai`, your question, system instructions, and context from up to 10 recent channel messages, including up to 4 images, may be sent to an AI provider selected by the operator. Read the [Privacy Policy](PRIVACY_POLICY.md) before using this feature.
+When AI is configured, you can use `/ai` or send `@orenjineko <question>` with a real Discord mention of the bot, not just its name as plain text. Mention-based AI works only in guild (server) channels, not in direct messages, and uses the same AI pipeline as `/ai`. A bare mention without a question returns usage guidance without calling the AI provider.
 
-Responses are public by default. Setting `visible:false` only limits who can see the response on Discord; it does not prevent context from being sent to the AI provider. Use the command only when you are authorized to share the relevant content. Do not attempt to use the bot to obtain information from channels you are not allowed to access.
+For either type of AI request, your question, system instructions, and context from up to 10 recent channel messages preceding the command or mention message, including up to 4 images from that history, may be sent to an AI provider selected by the operator. Mentions always use the default system prompt. Read the [Privacy Policy](PRIVACY_POLICY.md) before using these features.
+
+Mention-based questions and responses are always public in the channel. `/ai` responses are public by default; private responses (`visible:false`) and custom system instructions (`system`) remain available only through `/ai`. Setting `visible:false` only limits who can see the response on Discord; it does not prevent context from being sent to the AI provider. Use AI only when you are authorized to share the relevant content. Do not attempt to use the bot to obtain information from channels you are not allowed to access.
 
 AI-generated content may be incorrect, incomplete, or inappropriate. You should verify it before using or sharing it and are responsible for how you use it. Do not rely solely on AI responses for medical, legal, financial, or other important decisions.
 

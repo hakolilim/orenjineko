@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::discord::{Guild, now_ms};
 use crate::json::Json;
 use crate::websocket::{ConnectError, Event, WebSocket};
-use crate::{App, SHUTDOWN, commands, game};
+use crate::{App, SHUTDOWN, ai, commands, game};
 
 const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 15);
 const DEFAULT_GATEWAY: &str = "wss://gateway.discord.gg";
@@ -16,6 +16,7 @@ const IDENTIFY_SPACING: Duration = Duration::from_secs(5);
 
 struct Workers {
     messages: Vec<SyncSender<Json>>,
+    mentions: Vec<SyncSender<Json>>,
     interactions: Vec<SyncSender<commands::ReceivedInteraction>>,
     ai: Vec<SyncSender<commands::ReceivedInteraction>>,
     autocomplete: Vec<SyncSender<commands::ReceivedInteraction>>,
@@ -36,11 +37,13 @@ impl Workers {
     fn new(app: &Arc<App>) -> Self {
         let mut threads = Vec::new();
         let messages = workers(app, 8, 128, game::message, &mut threads);
+        let mentions = workers(app, 4, 4, ai::message, &mut threads);
         let interactions = interaction_workers(app, 8, 16, &mut threads);
         let ai = interaction_workers(app, 4, 4, &mut threads);
         let autocomplete = autocomplete_workers(app, &mut threads);
         Self {
             messages,
+            mentions,
             interactions,
             ai,
             autocomplete,
@@ -50,7 +53,34 @@ impl Workers {
     }
 
     fn message(&self, app: &App, data: Json) {
-        if data["author"]["bot"].bool() || data["guild_id"].str().is_empty() {
+        if data["author"]["bot"].bool()
+            || !data["webhook_id"].str().is_empty()
+            || data["guild_id"].str().is_empty()
+        {
+            return;
+        }
+        let mentioned = {
+            let cache = app.discord.cache.read().unwrap();
+            ai::mention_question(&data, cache.user["id"].str()).is_some()
+        };
+        if mentioned {
+            let mut job = data;
+            let start = crate::store::random_index(self.mentions.len());
+            for channel in self
+                .mentions
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(self.mentions.len())
+            {
+                match channel.try_send(job) {
+                    Ok(()) => return,
+                    Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
+                        job = value
+                    }
+                }
+            }
+            queue_drop(app, "ai_mention");
             return;
         }
         let id = data["guild_id"].str().parse::<u64>().unwrap_or_default();
@@ -80,7 +110,13 @@ impl Workers {
     }
 
     fn join(self) {
-        drop((self.messages, self.interactions, self.ai, self.autocomplete));
+        drop((
+            self.messages,
+            self.mentions,
+            self.interactions,
+            self.ai,
+            self.autocomplete,
+        ));
         for worker in self.threads {
             let _ = worker.join();
         }
@@ -941,12 +977,56 @@ mod tests {
     fn no_workers() -> Workers {
         Workers {
             messages: vec![],
+            mentions: vec![],
             interactions: vec![],
             ai: vec![],
             autocomplete: vec![],
             threads: vec![],
             shard_count: 1,
         }
+    }
+
+    #[test]
+    fn mentions_use_a_bounded_separate_queue_and_never_enter_games() {
+        let app = test_app();
+        app.discord.cache.write().unwrap().user = json!({"id": "42"});
+        let (game_send, game_receive) = sync_channel(2);
+        let (mention_send, mention_receive) = sync_channel(1);
+        let (other_send, other_receive) = sync_channel(1);
+        let mut workers = no_workers();
+        workers.messages = vec![game_send];
+        workers.mentions = vec![mention_send, other_send];
+        let data = |content: &str| json!({"guild_id": "4194304", "channel_id": "channel", "id": "100", "author": {"id": "user"}, "content": content});
+        workers.message(&app, data("<@42> câu hỏi"));
+        assert!(game_receive.try_recv().is_err());
+        workers.message(&app, data("<@!42> câu hỏi nữa"));
+        workers.message(&app, data("<@42> quá tải"));
+        assert_eq!(app.discord.cache.read().unwrap().gateway.queue_drops, 1);
+        assert!(
+            mention_receive.try_recv().unwrap()["content"]
+                .str()
+                .contains("câu hỏi")
+        );
+        assert!(
+            other_receive.try_recv().unwrap()["content"]
+                .str()
+                .contains("câu hỏi")
+        );
+        assert!(game_receive.try_recv().is_err());
+        workers.message(&app, data("mèo cam"));
+        assert_eq!(game_receive.try_recv().unwrap()["content"].str(), "mèo cam");
+        for kind in ["bot", "webhook", "dm"] {
+            let mut message = data("<@42> bỏ qua");
+            match kind {
+                "bot" => message["author"]["bot"] = true.into(),
+                "webhook" => message["webhook_id"] = "hook".into(),
+                _ => message["guild_id"] = "".into(),
+            }
+            workers.message(&app, message);
+        }
+        assert!(game_receive.try_recv().is_err());
+        assert!(mention_receive.try_recv().is_err());
+        assert!(other_receive.try_recv().is_err());
     }
 
     #[test]

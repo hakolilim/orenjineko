@@ -1,6 +1,6 @@
 # OrenjiNeko Privacy Policy
 
-Last updated: November 21, 2026.
+Last updated: December 14, 2026.
 
 ## Scope and Contact
 
@@ -13,17 +13,19 @@ The bot is maintained by hakolilim. For questions, incident reports, or requests
 - **Servers and channels:** server IDs, game channel IDs, game modes, and Premium status. Server names, icons, and member counts may be read from Discord to display server information.
 - **Word-chain players:** user IDs, display names, avatar URLs, and ranking statistics for each server. In an active game channel, the bot may create or update a ranking profile while processing a message, even if that message is not a valid word.
 - **Game state:** the words used in the current word-chain round and the most recent player's ID and name; the current count and the most recent player's ID in a counting channel.
-- **Message content:** the bot reads messages in channels it can access to recognize commands and run games. It does not store complete chat histories in its database; valid words in the current round are stored to check for duplicates and restore game state.
+- **Message content:** the bot reads messages in channels it can access to recognize commands and AI mentions and run games. It does not store complete chat histories in its database; valid words in the current round are stored to check for duplicates and restore game state.
 - **Word reports and suggestions:** the word, reason, submitter's username, and server name, ID, and icon are sent to a review channel on Discord. The bot may send the submitter a direct message with the outcome. Approved words are stored in the shared dictionary or blacklist.
 - **Statistics and logs:** dictionary lookup counts, words played, and rounds played. Operational logs may contain server, channel, and user names, command names, words played, and error information for troubleshooting.
 
-## Using the /ai Command
+## Using AI: /ai and Bot Mentions
 
-The bot sends your question, system instructions (default or supplied by you), and context from up to **10 recent messages** preceding the command in the channel to the AI provider configured by the operator. This context may include other users' messages and earlier bot replies, together with the senders' display names.
+When AI is configured, you can use `/ai` or send `@orenjineko <question>` with a real Discord mention of the bot, not just its name as plain text. Mention-based AI is available only in guild (server) channels, not in direct messages, and uses the same AI pipeline as `/ai`. A bare mention without a question returns usage guidance without calling the AI provider.
 
-The bot may send up to **4 of the most recent images** in that context as URLs, including image attachments and images or thumbnails from embeds or link previews. The AI provider may access those URLs to process the images. If the model does not support images, the bot may retry using text only.
+For either type of AI request, the bot sends your question, system instructions, and context from up to **10 recent messages** preceding the command or mention message in the channel to the AI provider configured by the operator. Mentions always use the default system prompt; `/ai` can use the default or instructions supplied by you. This context may include other users' messages and earlier bot replies, together with the senders' display names.
 
-Your question and the answer are **public in the channel by default**. Set `visible:false` to make the Discord response visible only to you; this setting still sends the same context to the AI provider. Do not include passwords, tokens, sensitive information, or data you are not authorized to share in your question or its context. Server administrators should restrict the bot's channel access if they do not want a channel's content used as AI context.
+The bot may send up to **4 of the most recent images** in that history context as URLs, including image attachments and images or thumbnails from embeds or link previews. The AI provider may access those URLs to process the images. If the model does not support images, the bot may retry using text only.
+
+Mention-based questions and responses are **always public in the channel**. With `/ai`, your question and the answer are **public in the channel by default**; set `visible:false` to make the Discord response visible only to you. Private responses and custom system instructions are available only through `/ai`. The visibility setting still sends the same context to the AI provider. Do not include passwords, tokens, sensitive information, or data you are not authorized to share in your question or its context. Server administrators should restrict the bot's channel access if they do not want a channel's content used as AI context.
 
 The bot does not save AI conversations to Supabase. Responses are sent through Discord, and the AI provider applies its own retention and processing policies. The provider may change with the operator's configuration. Contact the maintainer in the support server to identify the current provider and applicable policies before sending data.
 
@@ -33,7 +35,7 @@ Data is used to operate games, restore game state, display rankings and statisti
 
 - **Discord** processes messages, interactions, files, and content displayed on its platform under the [Discord Privacy Policy](https://discord.com/privacy).
 - **Supabase (Postgres)** stores configuration, game state, rankings, the dictionary, the blacklist, statistics, and Premium status. Data is also loaded into memory on the server running the bot.
-- **The configured AI provider** receives the data described in the `/ai` section when that command is used.
+- **The configured AI provider** receives the data described in the AI section when `/ai` or a bot mention with a question is used.
 - **Hosting services** process operational activity and may retain technical logs. Data may also be disclosed when necessary to meet applicable legal obligations.
 
 Leaderboards display players' names, avatars, and statistics to viewers in the server. Reports can be viewed by people who have access to the review channel. The public status page displays bot information and aggregate statistics, rather than individual player lists.

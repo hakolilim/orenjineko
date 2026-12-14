@@ -5,12 +5,153 @@ use std::time::{Duration, Instant};
 
 use crate::App;
 use crate::config::AiConfig;
-use crate::discord::{COLOR, Interaction, clip, display_name, field};
+use crate::discord::{COLOR, Discord, Interaction, clip, display_name, field, safe_message};
 use crate::http::Request;
 use crate::json::Json;
 
 const MAX_REPLY: usize = 1024;
 const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Only explicit mention tokens trigger AI; reply metadata alone is not a request.
+pub fn mention_question(message: &Json, bot: &str) -> Option<String> {
+    if bot.is_empty()
+        || message["guild_id"].str().is_empty()
+        || message["author"]["bot"].bool()
+        || !message["webhook_id"].str().is_empty()
+    {
+        return None;
+    }
+    let content = message["content"].str();
+    let mention = format!("<@{bot}>");
+    let nickname = format!("<@!{bot}>");
+    (content.contains(&mention) || content.contains(&nickname)).then(|| {
+        content
+            .replace(&mention, "")
+            .replace(&nickname, "")
+            .trim()
+            .to_owned()
+    })
+}
+
+enum Response<'a> {
+    Interaction(&'a Interaction<'a>),
+    Message {
+        discord: &'a Discord,
+        channel: &'a str,
+        original: String,
+        source: &'a str,
+    },
+}
+
+impl Response<'_> {
+    fn edit(&self, data: Json) -> Result<(), String> {
+        match self {
+            Self::Interaction(event) => event.edit(data),
+            Self::Message {
+                discord,
+                channel,
+                original,
+                ..
+            } => {
+                discord.rest(
+                    "PATCH",
+                    &format!("/channels/{channel}/messages/{original}"),
+                    Some(safe_message(data)),
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    fn reply_data(&self, mut data: Json) -> Json {
+        if let Self::Message { source, .. } = self {
+            data["message_reference"] =
+                json!({"message_id": (*source), "fail_if_not_exists": false});
+        }
+        safe_message(data)
+    }
+
+    fn follow(&self, data: Json) -> Result<(), String> {
+        match self {
+            Self::Interaction(event) => event.follow(data),
+            Self::Message {
+                discord, channel, ..
+            } => {
+                discord.send(channel, self.reply_data(data))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn follow_file(&self, mut data: Json, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Interaction(event) => event.follow_file(data, bytes),
+            Self::Message {
+                discord, channel, ..
+            } => {
+                data["attachments"] = json!([{"id": 0, "filename": "ai-latex.png"}]);
+                discord.upload(
+                    &format!("/channels/{channel}/messages"),
+                    self.reply_data(data),
+                    "ai-latex.png",
+                    bytes,
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn message(app: &std::sync::Arc<App>, data: Json) {
+    let bot = app.discord.cache.read().unwrap().user["id"]
+        .str()
+        .to_owned();
+    let Some(question) = mention_question(&data, &bot) else {
+        return;
+    };
+    let Some(_activity) = app.activity.begin(data["guild_id"].str()) else {
+        return;
+    };
+    if let Err(error) = execute_message(app, &data, &question) {
+        eprintln!("AI mention: {error}");
+    }
+}
+
+fn execute_message(app: &App, message: &Json, question: &str) -> Result<(), String> {
+    let config = &app.config.ai;
+    let payload = if !config.enabled {
+        json!({"content": "Tính năng AI hiện chưa được cấu hình!"})
+    } else if question.is_empty() {
+        json!({"content": "Bạn muốn hỏi gì? Gửi @orenjineko <câu hỏi> hoặc dùng /ai."})
+    } else {
+        json!({"embeds": [(answer(config, question, "", true, 0, 1))]})
+    };
+    let channel = message["channel_id"].str();
+    let source = message["id"].str();
+    let mut payload = payload;
+    payload["message_reference"] = json!({"message_id": source, "fail_if_not_exists": false});
+    let sent = app.discord.send(channel, payload)?;
+    if !config.enabled || question.is_empty() {
+        return Ok(());
+    }
+    let original = sent["id"].str().to_owned();
+    if original.is_empty() {
+        return Err("Discord không trả về ID phản hồi AI".into());
+    }
+    let response = Response::Message {
+        discord: &app.discord,
+        channel,
+        original,
+        source,
+    };
+    let result = respond(app, &response, question, &config.prompt, channel, source);
+    if result.is_err() {
+        let _ = response.edit(
+            json!({"content": "Đã xảy ra lỗi khi trả lời AI. Vui lòng thử lại.", "embeds": []}),
+        );
+    }
+    result
+}
 
 pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
     let config = &app.config.ai;
@@ -25,13 +166,28 @@ pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
         .to_owned();
     let _ = event.edit(json!({"embeds": [(answer(config, &question, "", true, 0, 1))]}));
 
+    respond(
+        app,
+        &Response::Interaction(event),
+        &question,
+        &system,
+        event.channel(),
+        event.data["id"].str(),
+    )
+}
+
+fn respond(
+    app: &App,
+    event: &Response<'_>,
+    question: &str,
+    system: &str,
+    channel: &str,
+    before: &str,
+) -> Result<(), String> {
+    let config = &app.config.ai;
     let context = match app.discord.rest(
         "GET",
-        &format!(
-            "/channels/{}/messages?limit=10&before={}",
-            event.channel(),
-            event.data["id"].str()
-        ),
+        &format!("/channels/{channel}/messages?limit=10&before={before}"),
         None,
     ) {
         Ok(context) => context,
@@ -46,12 +202,12 @@ pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
         .to_owned();
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(context_messages(context.array().to_vec(), &bot));
-    messages.push(json!({"role": "user", "content": (&question)}));
+    messages.push(json!({"role": "user", "content": question}));
 
     let has_images = messages
         .iter()
         .any(|message| matches!(message["content"], Json::Array(_)));
-    let (mut text, mut result) = stream(config, event, &question, &messages);
+    let (mut text, mut result) = stream(config, event, question, &messages);
     let mut warning = None;
     if has_images
         && text.trim().is_empty()
@@ -72,7 +228,7 @@ pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
             "Model/provider hiện tại không hỗ trợ xem ảnh; AI đã trả lời chỉ dựa trên văn bản."
                 .to_owned(),
         );
-        (text, result) = stream(config, event, &question, &messages);
+        (text, result) = stream(config, event, question, &messages);
     }
     if let Err(error) = result {
         let message = error.display(config.timeout);
@@ -85,7 +241,7 @@ pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
     let parts = split_chunks(&text);
     for (index, part) in parts.iter().enumerate() {
         let mut payload =
-            json!({"embeds": [(answer(config, &question, part, false, index, parts.len()))]});
+            json!({"embeds": [(answer(config, question, part, false, index, parts.len()))]});
         if index + 1 == parts.len()
             && let Some(warning) = &warning
         {
@@ -105,7 +261,7 @@ pub fn execute(app: &App, event: &mut Interaction) -> Result<(), String> {
     Ok(())
 }
 
-fn send_preview(event: &Interaction, text: &str) -> Result<(), String> {
+fn send_preview(event: &Response<'_>, text: &str) -> Result<(), String> {
     let preview = crate::latex::preview(text)?;
     let warning = (preview.skipped > 0).then(|| format!(
         "⚠️ {} công thức không được preview (không hợp lệ, chưa được hỗ trợ hoặc vượt giới hạn). Xem LaTeX gốc trong câu trả lời.",
@@ -298,13 +454,17 @@ impl AiError {
 
 fn stream(
     config: &AiConfig,
-    event: &Interaction,
+    event: &Response<'_>,
     question: &str,
     messages: &[Json],
 ) -> (String, Result<(), AiError>) {
     let (tx, rx) = channel();
     thread::scope(|scope| {
+        #[cfg(test)]
+        let inherit_transport = crate::test_support::inherit_transport();
         scope.spawn(move || {
+            #[cfg(test)]
+            inherit_transport();
             let result = upstream(config, messages, &tx);
             let _ = tx.send(Update::Finished(result));
         });
@@ -518,6 +678,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognizes_only_explicit_bot_mentions_and_preserves_question_text() {
+        let data = |content: &str| json!({"guild_id": "guild", "content": content, "author": {"id": "user"}});
+        for (content, question) in [
+            ("<@42> Xin chào 🍊", "Xin chào 🍊"),
+            ("Giúp <@!42> mình\nnhé", "Giúp  mình\nnhé"),
+            ("<@42> <@!42> hỏi <@7>", "hỏi <@7>"),
+            ("  <@42> \n", ""),
+        ] {
+            assert_eq!(
+                mention_question(&data(content), "42").as_deref(),
+                Some(question)
+            );
+        }
+        for content in ["@orenjineko xin chào", "<@420>", "<@7>", "@everyone", ""] {
+            assert!(mention_question(&data(content), "42").is_none());
+        }
+        let mut reply = data("Không có token mention");
+        reply["mentions"] = json!([{"id": "42"}]);
+        reply["referenced_message"] = json!({"author": {"id": "42"}});
+        assert!(mention_question(&reply, "42").is_none());
+        assert!(mention_question(&data("<@42> hỏi"), "").is_none());
+        for (key, value) in [
+            ("guild_id", Json::from("")),
+            ("webhook_id", Json::from("hook")),
+        ] {
+            let mut message = data("<@42> hỏi");
+            message[key] = value;
+            assert!(mention_question(&message, "42").is_none());
+        }
+        let mut bot = data("<@42> hỏi");
+        bot["author"]["bot"] = true.into();
+        assert!(mention_question(&bot, "42").is_none());
+    }
+
+    #[test]
     fn image_context_prioritizes_new_images_and_deduplicates() {
         let images = context_messages(
             vec![
@@ -569,7 +764,254 @@ mod tests {
 #[cfg(test)]
 mod provider_tests {
     use super::*;
-    use crate::test_support::{Reply, mock};
+    use crate::test_support::{Reply, app, database, dictionary, mock, store};
+
+    fn test_app() -> App {
+        let (mut app, _) = mock(database(&[("words", dictionary())]), || app(store()));
+        app.config.ai.enabled = true;
+        app.discord.cache.write().unwrap().user = json!({"id": "42", "username": "Neko"});
+        app
+    }
+
+    fn source() -> Json {
+        json!({"id": "100", "channel_id": "channel", "guild_id": "guild", "author": {"id": "user"}, "content": "<@42> hỏi"})
+    }
+
+    fn initial() -> Reply {
+        Reply::json(
+            "POST",
+            "/api/v10/channels/channel/messages",
+            200,
+            json!({"id": "reply"}),
+        )
+    }
+
+    fn history() -> Reply {
+        Reply::json(
+            "GET",
+            "/api/v10/channels/channel/messages?limit=10&before=100",
+            200,
+            json!([]),
+        )
+    }
+
+    fn provider(text: &str) -> Reply {
+        Reply::json(
+            "POST",
+            "/chat/completions",
+            200,
+            json!({"choices": [{"message": {"content": text}}]}),
+        )
+    }
+
+    fn edit() -> Reply {
+        Reply::empty("PATCH", "/api/v10/channels/channel/messages/reply")
+    }
+
+    #[test]
+    fn bare_mentions_and_disabled_ai_only_send_safe_guidance() {
+        let mut app = test_app();
+        for (enabled, question, expected) in [
+            (true, "", "Bạn muốn hỏi gì?"),
+            (false, "hỏi", "chưa được cấu hình"),
+        ] {
+            app.config.ai.enabled = enabled;
+            let (_, requests) = mock(vec![initial()], || {
+                execute_message(&app, &source(), question).unwrap()
+            });
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].body["content"].str().contains(expected));
+            assert_eq!(
+                requests[0].body["message_reference"]["message_id"].str(),
+                "100"
+            );
+            assert_eq!(requests[0].body["allowed_mentions"]["parse"], json!([]));
+            assert!(!requests[0].body["allowed_mentions"]["replied_user"].bool());
+        }
+    }
+
+    #[test]
+    fn mention_pipeline_uses_default_prompt_history_and_public_chunked_replies() {
+        let app = test_app();
+        let text = format!("{} @everyone", "a".repeat(1600));
+        let (_, requests) = mock(
+            vec![initial(), history(), provider(&text), edit(), initial()],
+            || {
+                message(&std::sync::Arc::new(app), source());
+            },
+        );
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].body["messages"][0],
+            json!({"role": "system", "content": "Test"})
+        );
+        assert_eq!(
+            requests[2].body["messages"][1],
+            json!({"role": "user", "content": "hỏi"})
+        );
+        for request in [&requests[0], &requests[3], &requests[4]] {
+            assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
+            assert!(!request.body["allowed_mentions"]["replied_user"].bool());
+            assert_eq!(request.body["flags"].int() & 64, 0);
+        }
+        assert_eq!(
+            requests[4].body["message_reference"]["message_id"].str(),
+            "100"
+        );
+        assert!(
+            requests[3].body["embeds"][0]["fields"]
+                .array()
+                .iter()
+                .any(|field| field["value"].str().contains(&"a".repeat(100)))
+        );
+    }
+
+    #[test]
+    fn mention_failures_do_not_leave_loading_or_call_provider_without_a_reply() {
+        let app = test_app();
+        mock(
+            vec![Reply::json(
+                "POST",
+                "/api/v10/channels/channel/messages",
+                403,
+                json!({"code": 50013}),
+            )],
+            || {
+                assert!(execute_message(&app, &source(), "hỏi").is_err());
+            },
+        );
+        let (_, requests) = mock(
+            vec![
+                initial(),
+                Reply::json(
+                    "GET",
+                    "/api/v10/channels/channel/messages?limit=10&before=100",
+                    403,
+                    json!({"code": 50013}),
+                ),
+                edit(),
+            ],
+            || {
+                execute_message(&app, &source(), "hỏi").unwrap();
+            },
+        );
+        assert!(
+            requests[2].body["content"]
+                .str()
+                .contains("Không thể đọc lịch sử")
+        );
+        let (_, requests) = mock(
+            vec![
+                initial(),
+                history(),
+                Reply::json(
+                    "POST",
+                    "/chat/completions",
+                    401,
+                    json!({"error": {"message": "Unauthorized"}}),
+                ),
+                edit(),
+            ],
+            || {
+                execute_message(&app, &source(), "hỏi").unwrap();
+            },
+        );
+        assert!(!requests[3].body["content"].str().is_empty());
+        assert_eq!(requests[3].body["embeds"], json!([]));
+    }
+
+    #[test]
+    fn mention_image_fallback_and_latex_upload_share_the_pipeline() {
+        let app = test_app();
+        let mut history = history();
+        history.body = json!([{"id": "99", "author": {"id": "other", "username": "Lan"}, "content": "ảnh", "attachments": [{"filename": "a.png", "url": "https://image/a.png"}]}]).encode().into_bytes();
+        let (_, requests) = mock(
+            vec![
+                initial(),
+                history,
+                Reply::json(
+                    "POST",
+                    "/chat/completions",
+                    415,
+                    json!({"error": {"message": "Unsupported image"}}),
+                ),
+                provider("Kết quả $x^2$"),
+                edit(),
+                initial(),
+            ],
+            || {
+                execute_message(&app, &source(), "hỏi").unwrap();
+            },
+        );
+        assert!(matches!(
+            requests[2].body["messages"][1]["content"],
+            Json::Array(_)
+        ));
+        assert!(matches!(
+            requests[3].body["messages"][1]["content"],
+            Json::Str(_)
+        ));
+        assert!(
+            requests[4].body["content"]
+                .str()
+                .contains("không hỗ trợ xem ảnh")
+        );
+        let upload = &requests[5];
+        assert!(
+            upload
+                .headers
+                .iter()
+                .any(|h| h.starts_with("Content-Type: multipart/form-data"))
+        );
+        let raw = String::from_utf8_lossy(&upload.raw_body);
+        assert!(raw.contains("ai-latex.png"));
+        let payload = raw
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1
+            .split("\r\n--")
+            .next()
+            .unwrap();
+        let payload = Json::parse(payload.as_bytes()).unwrap();
+        assert_eq!(
+            payload["allowed_mentions"],
+            json!({"parse": [], "replied_user": false})
+        );
+        assert_eq!(
+            payload["message_reference"],
+            json!({"message_id": "100", "fail_if_not_exists": false})
+        );
+    }
+
+    #[test]
+    fn slash_ai_still_uses_custom_system_and_private_followups() {
+        let app = test_app();
+        let data = json!({"id": "100", "channel_id": "channel", "application_id": "app", "token": "secret", "data": {"options": [{"name": "message", "value": "hỏi"}, {"name": "system", "value": "Custom"}]}});
+        let mut event = Interaction::received(
+            &app.discord,
+            data,
+            Instant::now(),
+            Instant::now() + Duration::from_secs(2),
+            crate::discord::AckState::Deferred,
+            true,
+        );
+        let path = "/api/v10/webhooks/app/secret/messages/@original";
+        let (_, requests) = mock(
+            vec![
+                Reply::empty("PATCH", path),
+                history(),
+                provider(&"a".repeat(1600)),
+                Reply::empty("PATCH", path),
+                Reply::empty("POST", "/api/v10/webhooks/app/secret"),
+            ],
+            || {
+                execute(&app, &mut event).unwrap();
+            },
+        );
+        assert_eq!(requests[2].body["messages"][0]["content"].str(), "Custom");
+        assert_eq!(requests[4].body["flags"].int(), 64);
+        assert_eq!(requests[4].body["allowed_mentions"]["parse"], json!([]));
+    }
 
     #[test]
     fn upstream_supports_providers_that_return_json_instead_of_sse() {

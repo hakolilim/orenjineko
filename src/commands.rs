@@ -740,7 +740,7 @@ fn help() -> Json {
         ),
         field(
             "AI",
-            "\x60/ai message:<câu hỏi>\x60 đọc ngữ cảnh kênh. Chọn \x60visible:false\x60 để câu trả lời chỉ hiện cho bạn.",
+            "Dùng \x60/ai message:<câu hỏi>\x60 hoặc mention thật bot trên Discord: \x60@orenjineko <câu hỏi>\x60. Mention chỉ dùng trong kênh máy chủ, không dùng trong DM; chạy cùng luồng AI như /ai, luôn công khai và dùng chỉ dẫn hệ thống mặc định. Cả hai dùng tối đa 10 tin nhắn trước đó và 4 ảnh từ lịch sử kênh. Chỉ mention mà không có câu hỏi sẽ nhận hướng dẫn, không gọi nhà cung cấp AI. Muốn phản hồi riêng tư hoặc tuỳ chỉnh chỉ dẫn, dùng /ai với \x60visible:false\x60 hoặc \x60system:<chỉ dẫn>\x60.",
             false,
         ),
         field(

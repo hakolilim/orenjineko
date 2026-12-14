@@ -12,7 +12,7 @@ Người duy trì: **hakolilim**. Để được hỗ trợ, báo lỗi hoặc y
 - Đếm số luân phiên giữa các thành viên, lưu số hiện tại và người đếm gần nhất.
 - Bảng xếp hạng nối từ theo máy chủ, thống kê cá nhân và thống kê toàn bot.
 - Báo cáo từ không phù hợp, đề xuất từ mới và quản lý danh sách đen qua kênh duyệt.
-- Chat AI qua API tương thích OpenAI Chat Completions, có streaming và hỗ trợ ngữ cảnh hình ảnh.
+- Chat AI bằng `/ai` hoặc mention thật `@orenjineko <câu hỏi>` trong kênh máy chủ, qua API tương thích OpenAI Chat Completions, có streaming và hỗ trợ ngữ cảnh hình ảnh.
 - Trang trạng thái, gợi ý nối từ, API trạng thái và hai trang chính sách công khai.
 
 ## Cập nhật lên v1.2.0
@@ -26,7 +26,7 @@ Xem [release note v1.2.0](RELEASE_NOTES.md) để biết thay đổi so với v1
 - Linux với libcurl 4, OpenSSL 3, Cairo, font DejaVu Sans và bộ chứng chỉ CA. Cần **Rust và Cargo 1.88+** khi tự build từ mã nguồn.
 - Một ứng dụng bot Discord và bot token.
 - Một project Supabase với URL và khoá `service_role`.
-- Kết nối tới Discord, Supabase và GitHub khi khởi tạo từ điển lần đầu; thêm kết nối tới nhà cung cấp AI nếu bật `/ai`.
+- Kết nối tới Discord, Supabase và GitHub khi khởi tạo từ điển lần đầu; thêm kết nối tới nhà cung cấp AI nếu bật AI qua `/ai` hoặc mention.
 
 ### Chuẩn bị Discord
 
@@ -149,7 +149,7 @@ Tham khảo [`.env.example`](.env.example). Không cần cấu hình AI để s�
 | `AI_SYSTEM_PROMPT` | Chỉ dẫn hệ thống mặc định; nếu bỏ trống, dùng trợ lý tiếng Việt trả lời ngắn gọn. |
 | `AI_TIMEOUT_MS` | Timeout gọi AI tính bằng mili giây; mặc định `30000`, giá trị rỗng hoặc không phải số dương sẽ dùng mặc định. |
 
-`/ai` chỉ được bật khi `AI_BASE_URL` hoặc `AI_API_KEY` có giá trị. Base URL là địa chỉ trước `/chat/completions`, không phải URL endpoint đầy đủ; dấu `/` cuối được tự loại bỏ.
+AI qua `/ai` và mention chỉ được bật khi `AI_BASE_URL` hoặc `AI_API_KEY` có giá trị. Base URL là địa chỉ trước `/chat/completions`, không phải URL endpoint đầy đủ; dấu `/` cuối được tự loại bỏ.
 
 Ví dụ cấu hình AI qua OpenAI:
 
@@ -183,6 +183,7 @@ Các ví dụ dùng tên tham số của slash command; với tham số có lự
 | `/broadcast message:<nội dung>` | Gửi thông báo đến các kênh nối từ và đếm số đã cấu hình. | Trong `REPORT_CHANNEL`; mọi thành viên có quyền dùng lệnh tại đó đều dùng được. |
 | `/leave [guild:<máy chủ>]` | Xoá dữ liệu của máy chủ được chọn rồi cho bot rời. | `MANAGE_GUILD`; tuỳ chọn `guild` chỉ dùng trong `REPORT_CHANNEL`. |
 | `/ai message:<câu hỏi> [system:<chỉ dẫn>] [visible:false]` | Chat AI với ngữ cảnh từ kênh hiện tại. | Đã cấu hình AI; bot đọc được lịch sử kênh. |
+| `@orenjineko <câu hỏi>` | Dùng cùng luồng AI như `/ai`, luôn trả lời công khai và dùng chỉ dẫn hệ thống mặc định. | Mention thật bot trên Discord; chỉ trong kênh máy chủ, không dùng trong DM; đã cấu hình AI và bot đọc được lịch sử kênh. |
 
 ### Nối từ
 
@@ -216,9 +217,11 @@ Bot chặn lượt mới của máy chủ đích, chờ các lượt đang xử 
 
 ### Trò chuyện với AI
 
-`/ai` gửi câu hỏi, chỉ dẫn hệ thống và ngữ cảnh từ tối đa **10 tin nhắn gần nhất** trước lệnh trong kênh tới nhà cung cấp AI. Ngữ cảnh gồm tên hiển thị và có thể chứa tin nhắn của thành viên khác. Bot gửi tối đa **4 ảnh mới nhất** qua URL từ attachment, embed hoặc link preview.
+Dùng `/ai message:<câu hỏi>` hoặc gửi `@orenjineko <câu hỏi>` với **mention thật bot trên Discord** (chọn bot trong danh sách mention, không chỉ gõ tên dạng văn bản). Mention chỉ hoạt động trong **kênh máy chủ**, không dùng trong DM, và chạy cùng luồng AI như `/ai`. Nếu chỉ mention bot mà không có câu hỏi, bot trả hướng dẫn sử dụng, **không gọi nhà cung cấp AI**.
 
-Câu hỏi và câu trả lời **công khai mặc định**. Chọn `visible:false` để chỉ người gọi thấy phản hồi trên Discord; tuỳ chọn này vẫn gửi cùng ngữ cảnh tới provider. Không đưa dữ liệu nhạy cảm hoặc nội dung không có quyền chia sẻ vào câu hỏi và ngữ cảnh.
+Cả hai cách gửi câu hỏi, chỉ dẫn hệ thống và ngữ cảnh từ tối đa **10 tin nhắn gần nhất** trước lệnh hoặc tin nhắn mention trong kênh tới nhà cung cấp AI. Ngữ cảnh gồm tên hiển thị và có thể chứa tin nhắn của thành viên khác hoặc phản hồi trước đó của bot. Bot gửi tối đa **4 ảnh mới nhất trong ngữ cảnh lịch sử này** qua URL từ attachment, embed hoặc link preview.
+
+Mention luôn dùng **chỉ dẫn hệ thống mặc định** (`AI_SYSTEM_PROMPT`, hoặc mặc định tích hợp nếu không cấu hình) và câu hỏi/câu trả lời **luôn công khai trong kênh**. Muốn tuỳ chỉnh chỉ dẫn hệ thống hoặc nhận phản hồi riêng tư, dùng `/ai` với `system:<chỉ dẫn>` hoặc `visible:false`. Với `/ai`, câu hỏi và câu trả lời **công khai mặc định**; `visible:false` chỉ giới hạn người thấy phản hồi trên Discord, vẫn gửi cùng ngữ cảnh tới provider. Không đưa dữ liệu nhạy cảm hoặc nội dung không có quyền chia sẻ vào câu hỏi và ngữ cảnh.
 
 Câu trả lời được cập nhật dần khi streaming và tách thành nhiều tin nhắn nếu dài. Provider trả kết quả không streaming vẫn được hỗ trợ; một số lỗi do model không nhận ảnh sẽ được thử lại bằng văn bản kèm thông báo. Nội dung AI có thể sai, cần kiểm tra trước khi sử dụng. Chi tiết xử lý và lưu giữ dữ liệu xem [Privacy Policy](PRIVACY_POLICY.md).
 

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::App;
@@ -64,26 +64,35 @@ struct Transport {
 }
 
 thread_local! {
-    static TRANSPORT: RefCell<Option<Transport>> = const { RefCell::new(None) };
+    static TRANSPORT: RefCell<Option<Arc<Mutex<Transport>>>> = const { RefCell::new(None) };
 }
 
 pub fn mock<R>(replies: Vec<Reply>, test: impl FnOnce() -> R) -> (R, Vec<Received>) {
     TRANSPORT.with(|slot| {
         assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(Transport {
+        *slot.borrow_mut() = Some(Arc::new(Mutex::new(Transport {
             replies: replies.into(),
             received: Vec::new(),
-        });
+        })));
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
     let transport = TRANSPORT.with(|slot| slot.borrow_mut().take().unwrap());
     let result = result.unwrap_or_else(|error| std::panic::resume_unwind(error));
+    let mut transport = transport.lock().unwrap();
     assert!(
         transport.replies.is_empty(),
         "Còn {} request chưa được gọi",
         transport.replies.len()
     );
-    (result, transport.received)
+    (result, std::mem::take(&mut transport.received))
+}
+
+/// Explicitly inherit just this test's transport in a scoped upstream thread.
+/// Other concurrent tests keep independent mocks; a provider call must never
+/// silently fall through to the real network during an AI integration test.
+pub fn inherit_transport() -> impl FnOnce() + Send {
+    let transport = TRANSPORT.with(|slot| slot.borrow().clone());
+    move || TRANSPORT.with(|slot| *slot.borrow_mut() = transport)
 }
 
 pub fn try_request(
@@ -91,8 +100,8 @@ pub fn try_request(
     write: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Option<Result<u16, String>> {
     TRANSPORT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let transport = slot.as_mut()?;
+        let transport = slot.borrow().clone()?;
+        let mut transport = transport.lock().unwrap();
         let (_, target) = request.url.split_once("://").unwrap();
         let path = &target[target.find('/').unwrap()..];
         let reply = transport
