@@ -15,9 +15,9 @@ Người duy trì: **hakolilim**. Để được hỗ trợ, báo lỗi hoặc y
 - Chat AI bằng `/ai` hoặc mention thật `@orenjineko <câu hỏi>` trong kênh máy chủ, qua API tương thích OpenAI Chat Completions, có streaming và hỗ trợ ngữ cảnh hình ảnh.
 - Trang trạng thái, gợi ý nối từ, API trạng thái và hai trang chính sách công khai.
 
-## Cập nhật lên v1.2.0
+## Cập nhật lên v1.2.1
 
-Xem [release note v1.2.0](RELEASE_NOTES.md) để biết thay đổi so với v1.1.2, hướng dẫn cập nhật PM2 (một hoặc nhiều shard), kiểm tra sau triển khai và quay lại binary cũ. Khi nâng từ v1.1.2, không cần đổi schema Supabase hoặc biến môi trường; giữ nguyên `.env` hiện có.
+Xem [release note v1.2.1](RELEASE_NOTES_v1.2.1.md) để biết thay đổi so với v1.2.0, hướng dẫn deploy mới, cập nhật PM2 (một hoặc nhiều shard), kiểm tra sau triển khai và rollback. Khi nâng từ v1.2.0, không cần đổi schema Supabase hoặc biến môi trường; giữ nguyên `.env` hiện có.
 
 ## Cài đặt và chạy
 
@@ -73,7 +73,7 @@ curl -fsS http://127.0.0.1:3000/api/status
 
 Dùng cổng `PORT` trong `.env` nếu đã đổi cổng mặc định. Khi API trả `"ready": true`, chạy `pm2 save`. Nếu PM2 chưa tự chạy khi VPS khởi động, dùng `pm2 startup`, chạy lệnh PM2 in ra rồi chạy `pm2 save`. [Hướng dẫn PM2 Startup](https://pm2.keymetrics.io/docs/usage/startup/)
 
-Để cập nhật bản đã chạy bằng PM2, dừng tiến trình bằng `pm2 stop orenjineko`, tải và giải nén gói mới trong cùng thư mục, rồi chạy `pm2 restart orenjineko`. File `.env` được giữ trong thư mục cài đặt qua các lần cập nhật.
+Để cập nhật bản đã chạy bằng PM2, làm theo [hướng dẫn nâng lên v1.2.1](RELEASE_NOTES_v1.2.1.md#cập-nhật-từ-v120-với-pm2): tải và kiểm tra checksum trước khi dừng bot, sao lưu bản hiện tại rồi mới thay binary. File `.env` không có trong gói phát hành và được giữ nguyên qua các lần cập nhật.
 
 #### Chẩn đoán khi Discord liên tục reconnect
 
