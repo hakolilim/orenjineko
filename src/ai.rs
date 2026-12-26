@@ -5,10 +5,17 @@ use std::time::{Duration, Instant};
 
 use crate::App;
 use crate::config::AiConfig;
-use crate::discord::{COLOR, Discord, Interaction, clip, display_name, field, safe_message};
+use crate::discord::{
+    COLOR, Discord, EPHEMERAL, Interaction, clip, display_name, field, safe_message,
+};
 use crate::http::Request;
 use crate::json::Json;
 
+const ANSWER_TITLE: &str = ":crystal_ball: Trí tuệ nhân tạo";
+const QUESTION_FIELD: &str = "Bạn hỏi";
+const ANSWER_FIELD: &str = "AI trả lời";
+const STREAMING_FOOTER: &str = "⏳ đang soạn...";
+const PENDING_ANSWER: &str = "*đang soạn...*";
 const MAX_REPLY: usize = 1024;
 const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 
@@ -337,13 +344,49 @@ fn message_images(message: &Json) -> impl Iterator<Item = &str> {
         )
 }
 
+fn embed_field<'a>(embed: &'a Json, name: &str) -> Option<&'a str> {
+    embed["fields"]
+        .array()
+        .iter()
+        .find(|field| field["name"].str() == name)
+        .map(|field| field["value"].str().trim())
+        .filter(|value| !value.is_empty())
+}
+
 fn context_messages(mut messages: Vec<Json>, bot: &str) -> Vec<Json> {
+    messages.retain(|message| message["flags"].int() & i64::from(EPHEMERAL) == 0);
     messages.sort_by_key(|message| message["id"].str().parse::<u64>().unwrap_or_default());
     let mut seen = HashSet::new();
     let mut newest = Vec::new();
     for message in messages.iter().rev() {
         let author = &message["author"];
-        let assistant = author["id"].str() == bot;
+        let assistant = !bot.is_empty() && author["id"].str() == bot;
+        if assistant
+            && let Some(embed) = message["embeds"]
+                .array()
+                .iter()
+                .find(|embed| embed["title"].str() == ANSWER_TITLE)
+        {
+            if embed["footer"]["text"].str().ends_with(STREAMING_FOOTER) {
+                continue;
+            }
+            let Some(reply) =
+                embed_field(embed, ANSWER_FIELD).filter(|text| *text != PENDING_ANSWER)
+            else {
+                continue;
+            };
+            // History is reversed below. A mention may already supply the user turn.
+            newest.push(json!({"role": "assistant", "content": reply}));
+            let source = message["message_reference"]["message_id"].str();
+            let has_source = !source.is_empty()
+                && messages.iter().any(|original| {
+                    original["id"].str() == source && !original["content"].str().trim().is_empty()
+                });
+            if !has_source && let Some(question) = embed_field(embed, QUESTION_FIELD) {
+                newest.push(json!({"role": "user", "content": question}));
+            }
+            continue;
+        }
         let role = if assistant { "assistant" } else { "user" };
         let text = message["content"].str().trim();
         let images = if assistant || seen.len() >= 4 {
@@ -653,22 +696,22 @@ fn answer(
         footer.push(format!("phần {}/{total}", index + 1));
     }
     if streaming {
-        footer.push("⏳ đang soạn...".into());
+        footer.push(STREAMING_FOOTER.into());
     }
     let mut fields = Vec::new();
     if index == 0 {
-        fields.push(field("Bạn hỏi", clip(question, MAX_REPLY), false));
+        fields.push(field(QUESTION_FIELD, clip(question, MAX_REPLY), false));
     }
     let response = if text.is_empty() {
-        "*đang soạn...*".to_owned()
+        PENDING_ANSWER.to_owned()
     } else if streaming && clip(text, MAX_REPLY).len() < text.len() {
         format!("{}\n\n*⏳ đang soạn tiếp...*", clip(text, MAX_REPLY - 40))
     } else {
         text.to_owned()
     };
-    fields.push(field("AI trả lời", response, false));
+    fields.push(field(ANSWER_FIELD, response, false));
     json!({
-        "title": ":crystal_ball: Trí tuệ nhân tạo", "color": COLOR, "fields": fields,
+        "title": ANSWER_TITLE, "color": COLOR, "fields": fields,
         "footer": {"text": (footer.join(" · "))}, "timestamp": (crate::web::timestamp())
     })
 }
@@ -984,8 +1027,75 @@ mod provider_tests {
     }
 
     #[test]
-    fn slash_ai_still_uses_custom_system_and_private_followups() {
+    fn history_uses_only_visible_answer_parts_in_chronological_order() {
+        let config = test_app().config.ai;
+        let first = answer(&config, "Kể chuyện", "Mở đầu", false, 0, 2);
+        let last = answer(&config, "Kể chuyện", "Kết thúc", false, 1, 2);
+        let first = json!({"id": "9", "author": {"id": "42"}, "embeds": [first]});
+        let last =
+            json!({"id": "10", "author": {"id": "42"}, "content": "⚠️ Cảnh báo", "embeds": [last]});
+        assert_eq!(
+            context_messages(vec![last.clone(), first], "42"),
+            vec![
+                json!({"role": "user", "content": "Kể chuyện"}),
+                json!({"role": "assistant", "content": "Mở đầu"}),
+                json!({"role": "assistant", "content": "Kết thúc"}),
+            ]
+        );
+        assert_eq!(
+            context_messages(vec![last], "42"),
+            vec![json!({"role": "assistant", "content": "Kết thúc"})]
+        );
+    }
+
+    #[test]
+    fn history_restores_mention_question_only_when_source_text_is_missing() {
+        let embed = answer(&test_app().config.ai, "hỏi", "đáp", false, 0, 1);
+        let reply = json!({"id": "101", "author": {"id": "42"}, "embeds": [embed],
+            "message_reference": {"message_id": "100"}});
+        let mut original = source();
+        original["author"]["username"] = "Lan".into();
+        assert_eq!(
+            context_messages(vec![reply.clone(), original], "42"),
+            vec![
+                json!({"role": "user", "content": "Lan: <@42> hỏi"}),
+                json!({"role": "assistant", "content": "đáp"}),
+            ]
+        );
+        assert_eq!(
+            context_messages(vec![reply], "42"),
+            vec![
+                json!({"role": "user", "content": "hỏi"}),
+                json!({"role": "assistant", "content": "đáp"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn history_ignores_private_unfinished_unrelated_and_other_authors_embeds() {
+        let config = test_app().config.ai;
+        let embed = answer(&config, "hỏi", "đáp", false, 0, 1);
+        let streaming = answer(&config, "hỏi", "chưa xong", true, 0, 1);
+        let empty = answer(&config, "hỏi", "  ", false, 0, 1);
+        let messages = vec![
+            json!({"author": {"id": "42"}, "flags": EPHEMERAL, "embeds": [(embed.clone())]}),
+            json!({"author": {"id": "42"}, "embeds": [streaming]}),
+            json!({"author": {"id": "42"}, "embeds": [empty]}),
+            json!({"author": {"id": "42"}, "embeds": [{"title": "🔎 Preview LaTeX", "image": {"url": "https://image/preview.png"}}]}),
+            json!({"author": {"id": "other", "bot": true}, "embeds": [(embed.clone())]}),
+        ];
+        assert!(context_messages(messages, "42").is_empty());
+        assert!(context_messages(vec![json!({"embeds": [embed]})], "").is_empty());
+    }
+
+    #[test]
+    fn slash_ai_restores_public_history_and_keeps_custom_system_and_private_followups() {
         let app = test_app();
+        let previous = answer(&app.config.ai, "Thủ đô của Nhật?", "Tokyo", false, 0, 1);
+        let mut history = history();
+        history.body = json!([{"id": "99", "author": {"id": "42"}, "embeds": [previous]}])
+            .encode()
+            .into_bytes();
         let data = json!({"id": "100", "channel_id": "channel", "application_id": "app", "token": "secret", "data": {"options": [{"name": "message", "value": "hỏi"}, {"name": "system", "value": "Custom"}]}});
         let mut event = Interaction::received(
             &app.discord,
@@ -999,7 +1109,7 @@ mod provider_tests {
         let (_, requests) = mock(
             vec![
                 Reply::empty("PATCH", path),
-                history(),
+                history,
                 provider(&"a".repeat(1600)),
                 Reply::empty("PATCH", path),
                 Reply::empty("POST", "/api/v10/webhooks/app/secret"),
@@ -1008,7 +1118,16 @@ mod provider_tests {
                 execute(&app, &mut event).unwrap();
             },
         );
-        assert_eq!(requests[2].body["messages"][0]["content"].str(), "Custom");
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].body["messages"],
+            json!([
+                {"role": "system", "content": "Custom"},
+                {"role": "user", "content": "Thủ đô của Nhật?"},
+                {"role": "assistant", "content": "Tokyo"},
+                {"role": "user", "content": "hỏi"}
+            ])
+        );
         assert_eq!(requests[4].body["flags"].int(), 64);
         assert_eq!(requests[4].body["allowed_mentions"]["parse"], json!([]));
     }
